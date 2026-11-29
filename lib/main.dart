@@ -1979,10 +1979,10 @@ class _HomePageState extends State<HomePage> {
                   const SizedBox(height: 8),
                   TextButton(
                     onPressed: () => launchUrl(
-                      Uri.parse('https://bgm.tv/dev/app'),
+                      Uri.parse('https://next.bgm.tv/demo/access-token'),
                       mode: LaunchMode.externalApplication,
                     ),
-                    child: const Text('获取 Bangumi 令牌'),
+                    child: const Text('创建 Bangumi 个人令牌'),
                   ),
                   SwitchListTile.adaptive(
                     contentPadding: EdgeInsets.zero,
