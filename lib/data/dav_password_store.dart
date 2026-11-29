@@ -38,4 +38,15 @@ class DavPasswordStore {
       await _storage.write(key: 'github.update.token', value: token);
     }
   }
+
+  Future<String> readBangumiToken() async =>
+      await _storage.read(key: 'bangumi.personal.token') ?? '';
+
+  Future<void> writeBangumiToken(String token) async {
+    if (token.isEmpty) {
+      await _storage.delete(key: 'bangumi.personal.token');
+    } else {
+      await _storage.write(key: 'bangumi.personal.token', value: token);
+    }
+  }
 }

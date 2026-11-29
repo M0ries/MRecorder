@@ -1,6 +1,8 @@
 import 'dart:convert';
 import 'dart:io';
 
+import 'package:crypto/crypto.dart';
+
 import 'content_cache.dart';
 
 class BangumiSubject {
@@ -45,6 +47,12 @@ class BangumiSubject {
 }
 
 class BangumiClient {
+  BangumiClient({this.token = ''});
+  final String token;
+  String get _cacheScope => token.isEmpty
+      ? 'public'
+      : 'account:${sha256.convert(utf8.encode(token)).toString().substring(0, 16)}';
+
   Future<dynamic> _request(String method, String path, [String? body]) async {
     final http = HttpClient()..connectionTimeout = const Duration(seconds: 12);
     try {
@@ -57,6 +65,9 @@ class BangumiClient {
         'MRecorder/1.3.2 (https://github.com/M0ries/MRecorder)',
       );
       request.headers.set(HttpHeaders.acceptHeader, 'application/json');
+      if (token.isNotEmpty) {
+        request.headers.set(HttpHeaders.authorizationHeader, 'Bearer $token');
+      }
       if (body != null) {
         request.headers.contentType = ContentType.json;
         request.write(body);
@@ -78,7 +89,7 @@ class BangumiClient {
     if (keyword.trim().isEmpty) return const [];
     final term = keyword.trim();
     final result = await ContentCache.instance.jsonResponse(
-      'bangumi-search:$term',
+      'bangumi-search:$_cacheScope:$term',
       () => _request(
         'POST',
         '/v0/search/subjects?limit=20',
@@ -102,7 +113,7 @@ class BangumiClient {
 
   Future<BangumiSubject> detail(int id, {bool refresh = false}) async {
     final result = await ContentCache.instance.jsonResponse(
-      'bangumi-detail:$id',
+      'bangumi-detail:$_cacheScope:$id',
       () => _request('GET', '/v0/subjects/$id'),
       refresh: refresh,
     );

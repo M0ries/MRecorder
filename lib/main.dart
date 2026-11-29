@@ -11,6 +11,7 @@ import 'package:url_launcher/url_launcher.dart';
 
 import 'data/bangumi.dart';
 import 'data/bangumi_metadata_sync.dart';
+import 'data/bangumi_personal_sync.dart';
 import 'data/content_cache.dart';
 import 'data/dav_password_store.dart';
 import 'data/external_import.dart';
@@ -248,6 +249,10 @@ class _HomePageState extends State<HomePage> {
   UpdateRelease? availableUpdate;
   bool checkingUpdate = false;
   bool refreshingBangumi = false;
+  bool connectingBangumiPersonal = false;
+  bool syncingBangumiPersonal = false;
+  final TextEditingController bangumiTokenController = TextEditingController();
+  String bangumiPersonalStatus = '';
   String bangumiRefreshStatus = '';
   bool downloadingUpdate = false;
   int updateReceived = 0;
@@ -271,15 +276,11 @@ class _HomePageState extends State<HomePage> {
     );
     sortDescending = widget.store.getString('library.descending') != 'false';
     widget.store.addListener(_refresh);
-    timer = Timer.periodic(
-      const Duration(minutes: 10),
-      (_) => unawaited(_backgroundSync()),
-    );
+    timer = Timer.periodic(const Duration(minutes: 10), (_) {
+      unawaited(_periodicSync());
+    });
     WidgetsBinding.instance.addPostFrameCallback((_) {
-      if (mounted) unawaited(_backgroundSync());
-      if (mounted && widget.store.getString('bangumi.autoRefresh') != 'false') {
-        unawaited(_refreshBangumiMetadata());
-      }
+      if (mounted) unawaited(_startupSync());
       if (mounted && widget.store.getString('updates.autoCheck') != 'false') {
         unawaited(_checkUpdate(automatic: true));
       }
@@ -289,12 +290,192 @@ class _HomePageState extends State<HomePage> {
   @override
   void dispose() {
     timer?.cancel();
+    bangumiTokenController.dispose();
     widget.store.removeListener(_refresh);
     super.dispose();
   }
 
   void _refresh() {
     if (mounted) setState(() {});
+  }
+
+  Future<void> _startupSync() async {
+    await _backgroundSync();
+    if (mounted) await _loadBangumiToken();
+    if (mounted && widget.store.getString('bangumi.autoRefresh') != 'false') {
+      unawaited(_refreshBangumiMetadata());
+    }
+  }
+
+  Future<void> _periodicSync() async {
+    await _backgroundSync();
+    if (mounted && widget.store.getString('bangumi.personalAuto') == 'true') {
+      await _syncBangumiPersonal(automatic: true);
+    }
+  }
+
+  Future<void> _loadBangumiToken() async {
+    try {
+      final token = await widget.passwords.readBangumiToken();
+      if (!mounted) return;
+      if (bangumiTokenController.text.isEmpty) {
+        bangumiTokenController.text = token;
+      }
+      if (bangumiTokenController.text == token &&
+          token.isNotEmpty &&
+          widget.store.getString('bangumi.personalAuto') == 'true' &&
+          widget.store.getString('bangumi.personalUsername').isNotEmpty) {
+        unawaited(_syncBangumiPersonal(automatic: true));
+      }
+    } catch (error) {
+      if (mounted) {
+        setState(() => bangumiPersonalStatus = '读取 Bangumi 凭据失败：$error');
+      }
+    }
+  }
+
+  Future<void> _syncBangumiPersonal({bool automatic = false}) async {
+    if (connectingBangumiPersonal || syncingBangumiPersonal) return;
+    if (importing || busy || _autoSyncRunning) {
+      if (!automatic && mounted) {
+        setState(() => bangumiPersonalStatus = '其他同步尚未结束，请稍后重试');
+      }
+      return;
+    }
+    final token = bangumiTokenController.text.trim();
+    if (token.isEmpty) {
+      if (!automatic) {
+        setState(() => bangumiPersonalStatus = '请先填写 Bangumi 访问令牌');
+      }
+      return;
+    }
+    var localWinsFirst = false;
+    setState(() => connectingBangumiPersonal = true);
+    try {
+      final username = await BangumiPersonalClient(token).username();
+      if (!mounted) return;
+      final previousUsername = widget.store.getString(
+        'bangumi.personalUsername',
+      );
+      if (previousUsername.isEmpty || previousUsername != username) {
+        if (automatic) return;
+        final source = await showDialog<bool>(
+          context: context,
+          builder: (dialog) => AlertDialog(
+            title: const Text('首次同步同一部作品'),
+            content: Text(
+              '账号：$username。两边都有同一部作品时，以哪边的观看状态和评分为准？本地独有的记录会在 Bangumi 新建私密收藏，Bangumi 独有的作品会导入 MRecorder。私人笔记和观看日期不会上传。',
+            ),
+            actions: [
+              TextButton(
+                onPressed: () => Navigator.pop(dialog),
+                child: const Text('取消'),
+              ),
+              TextButton(
+                onPressed: () => Navigator.pop(dialog, false),
+                child: const Text('以 Bangumi 为准'),
+              ),
+              FilledButton(
+                onPressed: () => Navigator.pop(dialog, true),
+                child: const Text('以本地为准'),
+              ),
+            ],
+          ),
+        );
+        if (source == null || !mounted) return;
+        localWinsFirst = source;
+      }
+    } catch (error) {
+      if (mounted) {
+        setState(() => bangumiPersonalStatus = 'Bangumi 登录失败：$error');
+      }
+      return;
+    } finally {
+      if (mounted) setState(() => connectingBangumiPersonal = false);
+    }
+    if (!mounted) return;
+    if (importing || busy || _autoSyncRunning) {
+      if (!automatic) {
+        setState(() => bangumiPersonalStatus = '其他同步尚未结束，请稍后重试');
+      }
+      return;
+    }
+    setState(() {
+      syncingBangumiPersonal = true;
+      bangumiPersonalStatus = '正在读取 Bangumi 收藏…';
+    });
+    try {
+      // Wait for the latest token edit to reach secure storage before sync.
+      await (_passwordWrites['bangumi'] ?? Future<void>.value());
+      var result = await const BangumiPersonalSync().sync(
+        widget.store,
+        token,
+        localWinsFirst: localWinsFirst,
+        allowAccountSwitch: !automatic,
+        onProgress: (done, total) {
+          if (mounted && (done == total || done % 10 == 0)) {
+            setState(() => bangumiPersonalStatus = '同步 Bangumi $done/$total');
+          }
+        },
+      );
+      if (!mounted) return;
+      var importedCount = result.imported;
+      var uploadedCount = result.uploaded;
+      var skippedCount = result.skipped;
+      if (!automatic && result.conflicts > 0) {
+        final choice = await showDialog<BangumiConflictResolution>(
+          context: context,
+          builder: (dialog) => AlertDialog(
+            title: Text('有 ${result.conflicts} 项同步冲突'),
+            content: const Text(
+              '同一项在两边都改过，暂时保留两边原值。可以选择这次由哪边覆盖；已删除记录和无法写入的集数仍会跳过。',
+            ),
+            actions: [
+              TextButton(
+                onPressed: () => Navigator.pop(dialog),
+                child: const Text('稍后处理'),
+              ),
+              TextButton(
+                onPressed: () => Navigator.pop(
+                  dialog,
+                  BangumiConflictResolution.preferBangumi,
+                ),
+                child: const Text('以 Bangumi 为准'),
+              ),
+              FilledButton(
+                onPressed: () => Navigator.pop(
+                  dialog,
+                  BangumiConflictResolution.preferLocal,
+                ),
+                child: const Text('以本地为准'),
+              ),
+            ],
+          ),
+        );
+        if (choice != null) {
+          result = await const BangumiPersonalSync().sync(
+            widget.store,
+            token,
+            conflictResolution: choice,
+          );
+          importedCount += result.imported;
+          uploadedCount += result.uploaded;
+          skippedCount += result.skipped;
+        }
+      }
+      if (!mounted) return;
+      setState(
+        () => bangumiPersonalStatus =
+            '已导入或更新 $importedCount 条，上传 $uploadedCount 条，冲突 ${result.conflicts} 项，跳过 $skippedCount 项',
+      );
+      if (importedCount > 0) unawaited(_backgroundSync());
+    } catch (error) {
+      if (mounted) {
+        setState(() => bangumiPersonalStatus = 'Bangumi 同步失败：$error');
+      }
+    } finally {
+      if (mounted) setState(() => syncingBangumiPersonal = false);
+    }
   }
 
   Future<void> _refreshBangumiMetadata({bool force = false}) async {
@@ -304,15 +485,20 @@ class _HomePageState extends State<HomePage> {
       bangumiRefreshStatus = '准备检查 Bangumi 资料…';
     });
     try {
-      final result = await const BangumiMetadataSync().sync(
-        widget.store,
-        force: force,
-        onProgress: (done, total) {
-          if (mounted) {
-            setState(() => bangumiRefreshStatus = '检查 Bangumi 资料 $done/$total');
-          }
-        },
-      );
+      final result =
+          await BangumiMetadataSync(
+            client: BangumiClient(token: bangumiTokenController.text.trim()),
+          ).sync(
+            widget.store,
+            force: force,
+            onProgress: (done, total) {
+              if (mounted) {
+                setState(
+                  () => bangumiRefreshStatus = '检查 Bangumi 资料 $done/$total',
+                );
+              }
+            },
+          );
       if (!mounted) return;
       setState(
         () => bangumiRefreshStatus =
@@ -606,7 +792,12 @@ class _HomePageState extends State<HomePage> {
   Future<void> _edit([WatchEntry? entry]) async {
     final result = await Navigator.push<WatchEntry>(
       context,
-      MaterialPageRoute(builder: (_) => EntryEditor(entry: entry)),
+      MaterialPageRoute(
+        builder: (_) => EntryEditor(
+          entry: entry,
+          bangumiToken: bangumiTokenController.text.trim(),
+        ),
+      ),
     );
     if (result != null) {
       await _applyEntry(result, original: entry);
@@ -1121,7 +1312,10 @@ class _HomePageState extends State<HomePage> {
       if (!mounted) return;
       final subject = await Navigator.push<BangumiSubject>(
         context,
-        MaterialPageRoute(builder: (_) => const BangumiSearchPage()),
+        MaterialPageRoute(
+          builder: (_) =>
+              BangumiSearchPage(token: bangumiTokenController.text.trim()),
+        ),
       );
       if (subject == null || !mounted) return;
       final existing = widget.store.byBangumiId(subject.id);
@@ -1227,7 +1421,7 @@ class _HomePageState extends State<HomePage> {
           (e) =>
               (filter == null || e.status == filter) &&
               (query.isEmpty ||
-                  '${e.title} ${e.originalTitle} ${e.notes}'
+                  '${e.title} ${e.originalTitle} ${e.notes} ${e.bangumiComment}'
                       .toLowerCase()
                       .contains(query.toLowerCase())),
         )
@@ -1760,6 +1954,77 @@ class _HomePageState extends State<HomePage> {
                 crossAxisAlignment: CrossAxisAlignment.start,
                 children: [
                   Text(
+                    'Bangumi 个人收藏',
+                    style: Theme.of(context).textTheme.titleMedium
+                        ?.copyWith(fontWeight: FontWeight.bold),
+                  ),
+                  const SizedBox(height: 8),
+                  const Text(
+                    '同步想看、在看、看过、搁置、弃坑、整数评分、简评和已看集数。新建 Bangumi 收藏默认为私密；收藏星标、私人笔记、观看日期与播放位置只保存在 MRecorder。',
+                  ),
+                  const SizedBox(height: 12),
+                  TextField(
+                    controller: bangumiTokenController,
+                    obscureText: true,
+                    autocorrect: false,
+                    decoration: const InputDecoration(
+                      labelText: 'Bangumi 访问令牌',
+                      helperText: '也用于搜索和刷新账号可访问的受限作品',
+                    ),
+                    onChanged: (value) => _saveSecret(
+                      'bangumi',
+                      () => widget.passwords.writeBangumiToken(value.trim()),
+                    ),
+                  ),
+                  const SizedBox(height: 8),
+                  TextButton(
+                    onPressed: () => launchUrl(
+                      Uri.parse('https://bgm.tv/dev/app'),
+                      mode: LaunchMode.externalApplication,
+                    ),
+                    child: const Text('获取 Bangumi 令牌'),
+                  ),
+                  SwitchListTile.adaptive(
+                    contentPadding: EdgeInsets.zero,
+                    title: const Text('自动同步个人收藏'),
+                    subtitle: const Text('首次请手动同步并选择合并方式'),
+                    value:
+                        widget.store.getString('bangumi.personalAuto') ==
+                        'true',
+                    onChanged: (value) => widget.store.setString(
+                      'bangumi.personalAuto',
+                      value.toString(),
+                    ),
+                  ),
+                  if (bangumiPersonalStatus.isNotEmpty)
+                    Text(bangumiPersonalStatus),
+                  const SizedBox(height: 8),
+                  OutlinedButton.icon(
+                    onPressed:
+                        syncingBangumiPersonal || connectingBangumiPersonal
+                        ? null
+                        : _syncBangumiPersonal,
+                    icon: const Icon(Icons.sync),
+                    label: Text(
+                      connectingBangumiPersonal
+                          ? '正在连接…'
+                          : syncingBangumiPersonal
+                          ? '正在同步…'
+                          : '立即同步个人收藏',
+                    ),
+                  ),
+                ],
+              ),
+            ),
+          ),
+          const SizedBox(height: 16),
+          Card(
+            child: Padding(
+              padding: const EdgeInsets.all(16),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Text(
                     '外部导入',
                     style: Theme.of(context).textTheme.titleMedium
                         ?.copyWith(fontWeight: FontWeight.bold),
@@ -2075,7 +2340,8 @@ class Poster extends StatelessWidget {
 }
 
 class BangumiSearchPage extends StatefulWidget {
-  const BangumiSearchPage({super.key});
+  const BangumiSearchPage({super.key, this.token = ''});
+  final String token;
   @override
   State<BangumiSearchPage> createState() => _BangumiSearchPageState();
 }
@@ -2107,7 +2373,7 @@ class _BangumiSearchPageState extends State<BangumiSearchPage> {
       error = null;
     });
     try {
-      final found = await BangumiClient().search(query);
+      final found = await BangumiClient(token: widget.token).search(query);
       if (mounted && current == generation) setState(() => results = found);
     } catch (e) {
       if (mounted && current == generation) setState(() => error = '$e');
@@ -2119,7 +2385,8 @@ class _BangumiSearchPageState extends State<BangumiSearchPage> {
   Future<void> select(BangumiSubject subject) async {
     setState(() => loading = true);
     try {
-      final detail = await BangumiClient().detail(subject.id);
+      final detail = await BangumiClient(token: widget.token)
+          .detail(subject.id);
       if (mounted) Navigator.pop(context, detail);
     } catch (_) {
       if (mounted) Navigator.pop(context, subject);
@@ -2184,8 +2451,9 @@ class _BangumiSearchPageState extends State<BangumiSearchPage> {
 }
 
 class EntryEditor extends StatefulWidget {
-  const EntryEditor({super.key, this.entry});
+  const EntryEditor({super.key, this.entry, this.bangumiToken = ''});
   final WatchEntry? entry;
+  final String bangumiToken;
   @override
   State<EntryEditor> createState() => _EntryEditorState();
 }
@@ -2194,6 +2462,7 @@ class _EntryEditorState extends State<EntryEditor> {
   final formKey = GlobalKey<FormState>();
   late final TextEditingController title;
   late final TextEditingController notes;
+  late final TextEditingController bangumiComment;
   late final TextEditingController episode;
   late final TextEditingController episodeCount;
   late final TextEditingController cover;
@@ -2215,6 +2484,7 @@ class _EntryEditorState extends State<EntryEditor> {
     final e = widget.entry;
     title = TextEditingController(text: e?.title ?? '');
     notes = TextEditingController(text: e?.notes ?? '');
+    bangumiComment = TextEditingController(text: e?.bangumiComment ?? '');
     episode = TextEditingController(text: e?.episode?.toString() ?? '');
     episodeCount = TextEditingController(
       text: e?.episodeCount?.toString() ?? '',
@@ -2251,7 +2521,8 @@ class _EntryEditorState extends State<EntryEditor> {
     if (id == null || refreshingEpisodeCount) return;
     setState(() => refreshingEpisodeCount = true);
     try {
-      final subject = await BangumiClient().detail(id, refresh: force);
+      final subject = await BangumiClient(token: widget.bangumiToken)
+          .detail(id, refresh: force);
       if (mounted && subject.episodeCount > 0 && !episodeCountManual) {
         setState(() => episodeCount.text = subject.episodeCount.toString());
       }
@@ -2267,7 +2538,15 @@ class _EntryEditorState extends State<EntryEditor> {
 
   @override
   void dispose() {
-    for (final c in [title, notes, episode, episodeCount, cover, summary]) {
+    for (final c in [
+      title,
+      notes,
+      bangumiComment,
+      episode,
+      episodeCount,
+      cover,
+      summary,
+    ]) {
       c.dispose();
     }
     super.dispose();
@@ -2335,6 +2614,7 @@ class _EntryEditorState extends State<EntryEditor> {
         rating: rating,
         favorite: favorite,
         notes: notes.text.trim(),
+        bangumiComment: bangumiComment.text.trim(),
         episode: int.tryParse(episode.text),
         episodeCount: int.tryParse(episodeCount.text),
         episodeCountManual: old?.bangumiId == null || episodeCountManual,
@@ -2570,7 +2850,7 @@ class _EntryEditorState extends State<EntryEditor> {
                 value: rating ?? 0,
                 min: 0,
                 max: 10,
-                divisions: 20,
+                divisions: widget.entry?.bangumiId == null ? 20 : 10,
                 label: rating?.toStringAsFixed(1),
                 onChanged: (v) => setState(() => rating = v),
               ),
@@ -2585,10 +2865,22 @@ class _EntryEditorState extends State<EntryEditor> {
                 controller: notes,
                 maxLines: 4,
                 decoration: const InputDecoration(
-                  labelText: '评价 / 笔记',
+                  labelText: '私人笔记',
                   alignLabelWithHint: true,
                 ),
               ),
+              if (widget.entry?.bangumiId != null) ...[
+                const SizedBox(height: 12),
+                TextFormField(
+                  controller: bangumiComment,
+                  maxLines: 4,
+                  decoration: const InputDecoration(
+                    labelText: 'Bangumi 简评',
+                    helperText: '同步后会显示在 Bangumi；请勿填写私人内容',
+                    alignLabelWithHint: true,
+                  ),
+                ),
+              ],
               const SizedBox(height: 12),
               TextFormField(
                 controller: summary,

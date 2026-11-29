@@ -35,6 +35,7 @@ class WatchEntry {
     this.rating,
     this.favorite = false,
     this.notes = '',
+    this.bangumiComment = '',
     this.episode,
     this.episodeCount,
     this.episodeCountManual = false,
@@ -64,6 +65,9 @@ class WatchEntry {
   final double? rating;
   final bool favorite;
   final String notes;
+
+  /// Public Bangumi collection comment; local notes remain private to MR.
+  final String bangumiComment;
   final int? episode;
   final int? episodeCount;
   final bool episodeCountManual;
@@ -92,6 +96,7 @@ class WatchEntry {
     double? rating,
     bool? favorite,
     String? notes,
+    String? bangumiComment,
     int? episode,
     int? episodeCount,
     bool? episodeCountManual,
@@ -121,6 +126,7 @@ class WatchEntry {
     rating: rating ?? this.rating,
     favorite: favorite ?? this.favorite,
     notes: notes ?? this.notes,
+    bangumiComment: bangumiComment ?? this.bangumiComment,
     episode: episode ?? this.episode,
     episodeCount: episodeCount ?? this.episodeCount,
     episodeCountManual: episodeCountManual ?? this.episodeCountManual,
@@ -156,6 +162,7 @@ class WatchEntry {
     'rating': rating,
     'favorite': favorite,
     'notes': notes,
+    'bangumiComment': bangumiComment,
     'episode': episode,
     'episodeCount': episodeCount,
     'episodeCountManual': episodeCountManual,
@@ -227,6 +234,7 @@ class WatchEntry {
       rating: (json['rating'] as num?)?.toDouble(),
       favorite: json['favorite'] == true,
       notes: json['notes'] as String? ?? '',
+      bangumiComment: json['bangumiComment'] as String? ?? '',
       episode: (json['episode'] as num?)?.toInt(),
       episodeCount: (json['episodeCount'] as num?)?.toInt(),
       episodeCountManual:
