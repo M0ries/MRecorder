@@ -84,17 +84,17 @@ jobs:
           channel: stable
           cache: true
       - run: flutter pub get
-      - run: flutter build macos --release --build-name=1.3.3 --build-number=12
+      - run: flutter build macos --release --build-name=1.3.4 --build-number=13
       - name: Create preview installer
         run: |
           mkdir -p build/dmg
           cp -R build/macos/Build/Products/Release/MRecorder.app build/dmg/
           ln -s /Applications build/dmg/Applications
-          hdiutil create -volname MRecorder -srcfolder build/dmg -ov -format UDZO MR_macos_1.3.3.dmg
+          hdiutil create -volname MRecorder -srcfolder build/dmg -ov -format UDZO MR_macos_1.3.4.dmg
       - uses: actions/upload-artifact@v4
         with:
-          name: MR-macOS-1.3.3-preview
-          path: MR_macos_1.3.3.dmg
+          name: MR-macOS-1.3.4-preview
+          path: MR_macos_1.3.4.dmg
 
   release:
     if: github.event_name == 'release'

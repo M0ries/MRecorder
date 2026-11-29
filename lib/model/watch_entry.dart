@@ -42,6 +42,8 @@ class WatchEntry {
     this.progressMs,
     this.lastWatchAt,
     this.kazumiSource = '',
+    this.seriesId = '',
+    this.seriesName = '',
     this.deleted = false,
   });
 
@@ -74,6 +76,10 @@ class WatchEntry {
   final int? progressMs;
   final DateTime? lastWatchAt;
   final String kazumiSource;
+
+  /// Local display group. Individual Bangumi subjects stay independent.
+  final String seriesId;
+  final String seriesName;
   final DateTime updatedAt;
   final bool deleted;
 
@@ -103,6 +109,8 @@ class WatchEntry {
     int? progressMs,
     DateTime? lastWatchAt,
     String? kazumiSource,
+    String? seriesId,
+    String? seriesName,
     DateTime? updatedAt,
     bool? deleted,
   }) => WatchEntry(
@@ -133,6 +141,8 @@ class WatchEntry {
     progressMs: progressMs ?? this.progressMs,
     lastWatchAt: lastWatchAt ?? this.lastWatchAt,
     kazumiSource: kazumiSource ?? this.kazumiSource,
+    seriesId: seriesId ?? this.seriesId,
+    seriesName: seriesName ?? this.seriesName,
     updatedAt: updatedAt ?? DateTime.now().toUtc(),
     deleted: deleted ?? this.deleted,
   );
@@ -169,6 +179,8 @@ class WatchEntry {
     'progressMs': progressMs,
     'lastWatchAt': lastWatchAt?.toIso8601String(),
     'kazumiSource': kazumiSource,
+    'seriesId': seriesId,
+    'seriesName': seriesName,
     'updatedAt': updatedAt.toIso8601String(),
     'deleted': deleted,
   };
@@ -242,6 +254,8 @@ class WatchEntry {
       progressMs: (json['progressMs'] as num?)?.toInt(),
       lastWatchAt: _date(json['lastWatchAt']),
       kazumiSource: json['kazumiSource'] as String? ?? '',
+      seriesId: json['seriesId'] as String? ?? '',
+      seriesName: json['seriesName'] as String? ?? '',
       updatedAt:
           _date(json['updatedAt']) ?? DateTime.fromMillisecondsSinceEpoch(0),
       deleted: json['deleted'] == true,

@@ -58,7 +58,6 @@ void main() {
     await tester.tap(find.text('设置'));
     await tester.pumpAndSettle();
     expect(find.text('应用更新'), findsOneWidget);
-    expect(find.text('检查更新'), findsOneWidget);
     expect(find.textContaining('GitHub 访问令牌'), findsNothing);
     expect(find.text('青绿'), findsNothing);
     final before = Theme.of(tester.element(find.text('主题颜色')))
