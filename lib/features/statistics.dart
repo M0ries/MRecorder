@@ -76,9 +76,10 @@ List<RecordIssue> checkRecords(Iterable<WatchEntry> entries) {
     }
   }
   final issues = <RecordIssue>[];
+  final optional = <RecordIssue>[];
   for (final entry in visible) {
     if (entry.bangumiId == null) {
-      issues.add(RecordIssue(entry, '可选：关联 Bangumi 资料'));
+      optional.add(RecordIssue(entry, '可选：关联 Bangumi 资料'));
     }
     if (entry.status == WatchStatus.completed && entry.finishDate == null) {
       issues.add(RecordIssue(entry, '看完，但未填写结束日期'));
@@ -112,6 +113,7 @@ List<RecordIssue> checkRecords(Iterable<WatchEntry> entries) {
       }
     }
   }
+  issues.addAll(optional);
   return issues;
 }
 
