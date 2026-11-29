@@ -102,6 +102,22 @@ class JournalStore extends ChangeNotifier {
     final temporary = File('${_file.path}.tmp');
     await temporary.writeAsString(encodeEntries(_entries.values), flush: true);
     if (await _file.exists()) {
+      final day = DateTime.now().toUtc().toIso8601String().substring(0, 10);
+      final daily = File('${_file.path}.before-$day.bak');
+      if (!await daily.exists()) {
+        await _file.copy(daily.path);
+        final backups = await _file.parent
+            .list()
+            .where((item) => item is File &&
+                item.path.startsWith('${_file.path}.before-') &&
+                item.path.endsWith('.bak'))
+            .cast<File>()
+            .toList();
+        backups.sort((a, b) => b.path.compareTo(a.path));
+        for (final old in backups.skip(7)) {
+          await old.delete();
+        }
+      }
       await _file.copy('${_file.path}.bak');
     }
     if (Platform.isWindows && await _file.exists()) {

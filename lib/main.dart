@@ -3,6 +3,7 @@ import 'dart:convert';
 import 'dart:io';
 
 import 'package:file_selector/file_selector.dart';
+import 'package:dynamic_color/dynamic_color.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:package_info_plus/package_info_plus.dart';
@@ -50,11 +51,17 @@ void main() async {
 }
 
 const _accentColors = <({String id, String name, Color color})>[
+  (id: 'default', name: '默认', color: Color(0xFF5065B8)),
+  (id: 'teal', name: '青色', color: Color(0xFF148B83)),
   (id: 'blue', name: '蓝色', color: Color(0xFF5065B8)),
-  (id: 'teal', name: '青绿', color: Color(0xFF148B83)),
-  (id: 'green', name: '绿色', color: Color(0xFF4E8061)),
+  (id: 'indigo', name: '靛蓝色', color: Color(0xFF6775B1)),
+  (id: 'violet', name: '紫罗兰色', color: Color(0xFF8262AE)),
+  (id: 'pink', name: '粉红色', color: Color(0xFFBA6287)),
+  (id: 'yellow', name: '黄色', color: Color(0xFFB99836)),
   (id: 'orange', name: '橙色', color: Color(0xFFC66B39)),
-  (id: 'pink', name: '粉色', color: Color(0xFFBA6287)),
+  (id: 'deepOrange', name: '深橙色', color: Color(0xFFAE6248)),
+  // Keep older saved choices valid.
+  (id: 'green', name: '绿色', color: Color(0xFF4E8061)),
   (id: 'purple', name: '紫色', color: Color(0xFF8464B2)),
 ];
 Color _accentFor(String id) {
@@ -90,16 +97,31 @@ class MemoryTaker extends StatelessWidget {
     listenable: store,
     builder: (context, _) {
       final accent = _accentFor(store.getString('appearance.accent'));
-      final surface = Color.lerp(const Color(0xFFF7F8FC), accent, 0.045)!;
-      return MaterialApp(
-        title: 'MRecorder',
-        debugShowCheckedModeBanner: false,
-        theme: ThemeData(
+      final mode = switch (store.getString('appearance.themeMode')) {
+        'light' => ThemeMode.light,
+        'dark' => ThemeMode.dark,
+        _ => ThemeMode.system,
+      };
+      final oled = store.getString('appearance.oled') == 'true';
+      final systemFont = store.getString('appearance.systemFont') == 'true';
+      ThemeData theme(ColorScheme scheme) {
+        final dark = scheme.brightness == Brightness.dark;
+        final background = dark
+            ? oled
+                  ? Colors.black
+                  : const Color(0xFF17191D)
+            : Color.lerp(const Color(0xFFF7F8FC), accent, 0.045)!;
+        return ThemeData(
           useMaterial3: true,
-          colorScheme: ColorScheme.fromSeed(seedColor: accent),
-          scaffoldBackgroundColor: surface,
+          colorScheme: scheme,
+          fontFamily: systemFont
+              ? (Platform.isMacOS || Platform.isIOS
+                    ? '.AppleSystemUIFont'
+                    : 'Segoe UI')
+              : null,
+          scaffoldBackgroundColor: background,
           appBarTheme: AppBarTheme(
-            backgroundColor: surface,
+            backgroundColor: background,
             surfaceTintColor: Colors.transparent,
           ),
           inputDecorationTheme: InputDecorationTheme(
@@ -111,18 +133,43 @@ class MemoryTaker extends StatelessWidget {
           ),
           cardTheme: CardThemeData(
             elevation: 0,
-            color: Colors.white,
+            color: dark
+                ? (oled ? const Color(0xFF111111) : const Color(0xFF24262B))
+                : Colors.white,
             shape: RoundedRectangleBorder(
               borderRadius: BorderRadius.circular(16),
             ),
           ),
-        ),
-        home: HomePage(
-          store: store,
-          passwords: passwords,
-          initialMtPassword: mtPassword,
-          initialKazumiPassword: kazumiPassword,
-          currentVersion: currentVersion,
+        );
+      }
+
+      return DynamicColorBuilder(
+        builder: (lightDynamic, darkDynamic) => MaterialApp(
+          title: 'MRecorder',
+          debugShowCheckedModeBanner: false,
+          themeMode: mode,
+          theme: theme(
+            store.getString('appearance.dynamicColor') == 'true' &&
+                    lightDynamic != null
+                ? lightDynamic
+                : ColorScheme.fromSeed(seedColor: accent),
+          ),
+          darkTheme: theme(
+            store.getString('appearance.dynamicColor') == 'true' &&
+                    darkDynamic != null
+                ? darkDynamic
+                : ColorScheme.fromSeed(
+                    seedColor: accent,
+                    brightness: Brightness.dark,
+                  ),
+          ),
+          home: HomePage(
+            store: store,
+            passwords: passwords,
+            initialMtPassword: mtPassword,
+            initialKazumiPassword: kazumiPassword,
+            currentVersion: currentVersion,
+          ),
         ),
       );
     },
@@ -247,11 +294,13 @@ class HomePage extends StatefulWidget {
 
 class _HomePageState extends State<HomePage> {
   int page = 0;
-  bool groupSeries = false;
+  bool seriesOnly = false;
+  String? openSeriesId;
   WatchStatus? filter;
   String query = '';
   bool selecting = false;
   final Set<String> selectedIds = {};
+  final Set<String> selectedSeriesIds = {};
   LibrarySort sort = LibrarySort.updated;
   bool sortDescending = true;
   late String mtPassword;
@@ -280,7 +329,14 @@ class _HomePageState extends State<HomePage> {
     super.initState();
     mtPassword = widget.initialMtPassword;
     kazumiPassword = widget.initialKazumiPassword;
-    groupSeries = widget.store.getString('library.defaultView') == 'series';
+    final defaultView = widget.store.getString('library.defaultView');
+    seriesOnly = defaultView == 'series';
+    if (defaultView.startsWith('status:')) {
+      final name = defaultView.substring(7);
+      for (final status in WatchStatus.values) {
+        if (status.name == name) filter = status;
+      }
+    }
     final defaultPage = widget.store.getString('appearance.defaultPage');
     page = defaultPage == 'statistics'
         ? 1
@@ -366,6 +422,14 @@ class _HomePageState extends State<HomePage> {
 
   Future<void> _syncBangumiPersonal({bool automatic = false}) async {
     if (connectingBangumiPersonal || syncingBangumiPersonal) return;
+    if (automatic && widget.store.entries.isEmpty) {
+      if (mounted) {
+        setState(
+          () => bangumiPersonalStatus = '本机记录为空，已暂停 Bangumi 自动同步；请先检查备份，再手动同步',
+        );
+      }
+      return;
+    }
     if (importing || busy || _autoSyncRunning) {
       if (!automatic && mounted) {
         setState(() => bangumiPersonalStatus = '其他同步尚未结束，请稍后重试');
@@ -1346,6 +1410,11 @@ class _HomePageState extends State<HomePage> {
                 title: const Text('手动添加'),
                 onTap: () => Navigator.pop(context, 'manual'),
               ),
+              ListTile(
+                leading: const Icon(Icons.create_new_folder_outlined),
+                title: const Text('添加系列'),
+                onTap: () => Navigator.pop(context, 'series'),
+              ),
             ],
           ),
         ),
@@ -1353,6 +1422,7 @@ class _HomePageState extends State<HomePage> {
     );
     if (!mounted) return;
     if (choice == 'manual') await _edit();
+    if (choice == 'series') await _editSeries();
     if (choice == 'search') {
       if (!mounted) return;
       final subject = await Navigator.push<BangumiSubject>(
@@ -1470,7 +1540,7 @@ class _HomePageState extends State<HomePage> {
           ? FloatingActionButton.extended(
               onPressed: _add,
               icon: const Icon(Icons.add),
-              label: const Text('添加作品'),
+              label: const Text('添加'),
             )
           : null,
     );
@@ -1582,13 +1652,50 @@ class _HomePageState extends State<HomePage> {
   }
 
   Future<void> _renameSeries(String id, String name) async {
-    final next = await _seriesNameDialog(initial: name);
-    if (next == null || !mounted) return;
-    await _writeSeries(
-      widget.store.entries.where((e) => e.seriesId == id).toList(),
-      id,
-      next,
+    await _editSeries(id: id, name: name);
+  }
+
+  Future<void> _editSeries({String? id, String name = ''}) async {
+    final result = await Navigator.push<SeriesEditResult>(
+      context,
+      MaterialPageRoute(
+        builder: (_) => SeriesEditorPage(
+          entries: widget.store.entries,
+          initialName: name,
+          selectedIds: widget.store.entries
+              .where((entry) => entry.seriesId == id && id != null)
+              .map((entry) => entry.id)
+              .toSet(),
+        ),
+      ),
     );
+    if (result == null || !mounted) return;
+    final seriesId = id ?? newEntryId();
+    final touched = widget.store.entries
+        .where(
+          (entry) =>
+              entry.seriesId == seriesId || result.ids.contains(entry.id),
+        )
+        .toList();
+    if (touched.isEmpty) return;
+    final latest = touched
+        .map((e) => e.updatedAt)
+        .reduce((a, b) => a.isAfter(b) ? a : b);
+    final now = DateTime.now().toUtc();
+    final updatedAt = now.isAfter(latest)
+        ? now
+        : latest.add(const Duration(milliseconds: 1));
+    await widget.store.putAll(
+      touched.map((entry) {
+        final included = result.ids.contains(entry.id);
+        return entry.copyWith(
+          seriesId: included ? seriesId : '',
+          seriesName: included ? result.name : '',
+          updatedAt: updatedAt,
+        );
+      }),
+    );
+    unawaited(_backgroundSync());
   }
 
   Future<void> _ungroupSeries(String id) async {
@@ -1618,52 +1725,50 @@ class _HomePageState extends State<HomePage> {
     }
   }
 
-  Future<void> _showSeries(List<WatchEntry> members) async {
-    members.sort(
-      (a, b) => _compareEntries(a, b, LibrarySort.firstWatch, false),
-    );
-    await showModalBottomSheet<void>(
+  Future<void> _disbandSelectedSeries() async {
+    if (selectedSeriesIds.isEmpty) return;
+    final count = selectedSeriesIds.length;
+    final confirmed = await showDialog<bool>(
       context: context,
-      isScrollControlled: true,
-      showDragHandle: true,
-      builder: (sheetContext) => DraggableScrollableSheet(
-        expand: false,
-        initialChildSize: 0.7,
-        maxChildSize: 0.95,
-        builder: (context, controller) => ListView(
-          controller: controller,
-          children: [
-            ListTile(
-              title: Text(
-                members.first.seriesName,
-                style: Theme.of(context).textTheme.titleLarge,
-              ),
-              subtitle: Text('${members.length} 部作品'),
-            ),
-            for (final entry in members)
-              ListTile(
-                leading: Poster(url: entry.coverUrl, width: 40, height: 56),
-                title: Text(entry.title),
-                subtitle: Text(
-                  '${_kindName(entry.kind)} · ${_statusName(entry.status)} · ${_date(entry.firstWatchDate, entry.firstWatchPrecision)}',
-                ),
-                trailing: const Icon(Icons.chevron_right),
-                onTap: () {
-                  Navigator.pop(sheetContext);
-                  unawaited(_edit(entry));
-                },
-              ),
-          ],
-        ),
+      builder: (context) => AlertDialog(
+        title: Text('解散 $count 个系列？'),
+        content: const Text('系列内的作品记录和观看日期都会保留。'),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(context, false),
+            child: const Text('取消'),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.pop(context, true),
+            child: const Text('解散'),
+          ),
+        ],
       ),
     );
+    if (confirmed != true || !mounted) return;
+    final members = widget.store.entries
+        .where((entry) => selectedSeriesIds.contains(entry.seriesId))
+        .toList();
+    await _writeSeries(members, '', '');
+    if (mounted) setState(() => selectedSeriesIds.clear());
   }
 
   Widget _library() {
+    final allSeries = <String, List<WatchEntry>>{};
+    for (final entry in widget.store.entries) {
+      if (entry.seriesId.isNotEmpty) {
+        allSeries.putIfAbsent(entry.seriesId, () => []).add(entry);
+      }
+    }
+    if (openSeriesId != null && !allSeries.containsKey(openSeriesId)) {
+      openSeriesId = null;
+    }
     final entries = widget.store.entries
         .where(
           (e) =>
-              (filter == null || e.status == filter) &&
+              (openSeriesId != null
+                  ? e.seriesId == openSeriesId
+                  : seriesOnly || filter == null || e.status == filter) &&
               (query.isEmpty ||
                   '${e.title} ${e.originalTitle} ${e.seriesName} ${e.notes} ${e.bangumiComment}'
                       .toLowerCase()
@@ -1671,21 +1776,28 @@ class _HomePageState extends State<HomePage> {
         )
         .toList();
     entries.sort((a, b) => _compareEntries(a, b, sort, sortDescending));
-    final displayItems = <Object>[];
-    final seenSeries = <String>{};
-    for (final entry in entries) {
-      if (groupSeries && !selecting && entry.seriesId.isNotEmpty) {
-        if (seenSeries.add(entry.seriesId)) {
-          displayItems.add(
-            widget.store.entries
-                .where((item) => item.seriesId == entry.seriesId)
-                .toList(),
-          );
-        }
-      } else {
-        displayItems.add(entry);
-      }
-    }
+    final showingSeries = seriesOnly && openSeriesId == null;
+    final seriesItems = allSeries.values
+        .where(
+          (members) =>
+              query.isEmpty ||
+              members.first.seriesName.toLowerCase().contains(
+                query.toLowerCase(),
+              ) ||
+              members.any(
+                (entry) =>
+                    entry.title.toLowerCase().contains(query.toLowerCase()),
+              ),
+        )
+        .toList();
+    seriesItems.sort(
+      (a, b) => a.first.seriesName.compareTo(b.first.seriesName),
+    );
+    final allSeriesSelected =
+        seriesItems.isNotEmpty &&
+        seriesItems.every(
+          (members) => selectedSeriesIds.contains(members.first.seriesId),
+        );
     final allVisibleSelected =
         entries.isNotEmpty &&
         entries.every((entry) => selectedIds.contains(entry.id));
@@ -1701,7 +1813,13 @@ class _HomePageState extends State<HomePage> {
                   Expanded(
                     child: Text(
                       selecting
-                          ? '已选 ${selectedIds.length} 条'
+                          ? showingSeries
+                                ? '已选 ${selectedSeriesIds.length} 个系列'
+                                : '已选 ${selectedIds.length} 条'
+                          : openSeriesId != null
+                          ? allSeries[openSeriesId]!.first.seriesName
+                          : showingSeries
+                          ? '${seriesItems.length} 个系列'
                           : '${widget.store.entries.length} 部作品',
                       style: Theme.of(context).textTheme.titleLarge
                           ?.copyWith(fontWeight: FontWeight.bold),
@@ -1709,10 +1827,23 @@ class _HomePageState extends State<HomePage> {
                   ),
                   if (selecting) ...[
                     TextButton(
-                      onPressed: entries.isEmpty
+                      onPressed:
+                          (showingSeries
+                              ? seriesItems.isEmpty
+                              : entries.isEmpty)
                           ? null
                           : () => setState(() {
-                              if (allVisibleSelected) {
+                              if (showingSeries) {
+                                if (allSeriesSelected) {
+                                  selectedSeriesIds.removeAll(
+                                    seriesItems.map((e) => e.first.seriesId),
+                                  );
+                                } else {
+                                  selectedSeriesIds.addAll(
+                                    seriesItems.map((e) => e.first.seriesId),
+                                  );
+                                }
+                              } else if (allVisibleSelected) {
                                 selectedIds.removeAll(
                                   entries.map((entry) => entry.id),
                                 );
@@ -1722,7 +1853,11 @@ class _HomePageState extends State<HomePage> {
                                 );
                               }
                             }),
-                      child: Text(allVisibleSelected ? '取消当前选择' : '全选当前结果'),
+                      child: Text(
+                        (showingSeries ? allSeriesSelected : allVisibleSelected)
+                            ? '取消当前选择'
+                            : '全选当前结果',
+                      ),
                     ),
                     IconButton(
                       tooltip: '退出批量处理',
@@ -1730,6 +1865,7 @@ class _HomePageState extends State<HomePage> {
                       onPressed: () => setState(() {
                         selecting = false;
                         selectedIds.clear();
+                        selectedSeriesIds.clear();
                       }),
                     ),
                   ] else
@@ -1739,16 +1875,15 @@ class _HomePageState extends State<HomePage> {
                       onPressed: () => setState(() => selecting = true),
                     ),
                   if (!selecting) ...[
-                    IconButton(
-                      tooltip: groupSeries ? '当前：按系列折叠' : '当前：全部作品',
-                      icon: Icon(
-                        groupSeries
-                            ? Icons.folder_copy
-                            : Icons.folder_copy_outlined,
+                    if (openSeriesId != null)
+                      IconButton(
+                        tooltip: '返回系列',
+                        icon: const Icon(Icons.arrow_back),
+                        onPressed: () => setState(() {
+                          openSeriesId = null;
+                          query = '';
+                        }),
                       ),
-                      onPressed: () =>
-                          setState(() => groupSeries = !groupSeries),
-                    ),
                     PopupMenuButton<LibrarySort>(
                       tooltip: '按时间排序',
                       icon: const Icon(Icons.sort),
@@ -1816,15 +1951,16 @@ class _HomePageState extends State<HomePage> {
             Padding(
               padding: const EdgeInsets.symmetric(horizontal: 20, vertical: 8),
               child: TextField(
+                key: ValueKey('library-search-${openSeriesId ?? (seriesOnly ? 'series' : 'works')}'),
                 onChanged: (v) => setState(() {
                   query = v;
                   selectedIds.clear();
                 }),
-                decoration: const InputDecoration(
-                  prefixIcon: Icon(Icons.search),
+                decoration: InputDecoration(
+                  prefixIcon: const Icon(Icons.search),
                   hintText: '搜索我的记录',
                   filled: true,
-                  fillColor: Colors.white,
+                  fillColor: Theme.of(context).cardColor,
                 ),
               ),
             ),
@@ -1835,6 +1971,7 @@ class _HomePageState extends State<HomePage> {
                 padding: const EdgeInsets.symmetric(horizontal: 20),
                 children: [
                   _filterChip('全部', null),
+                  _seriesFilterChip(),
                   for (final status in WatchStatus.values)
                     _filterChip(_statusName(status), status),
                 ],
@@ -1843,10 +1980,22 @@ class _HomePageState extends State<HomePage> {
             if (selecting)
               Padding(
                 padding: const EdgeInsets.fromLTRB(20, 4, 20, 8),
-                child: selectedIds.isEmpty
+                child:
+                    (showingSeries
+                        ? selectedSeriesIds.isEmpty
+                        : selectedIds.isEmpty)
                     ? const Align(
                         alignment: Alignment.centerLeft,
-                        child: Text('点击记录卡片选择作品'),
+                        child: Text('点击卡片选择'),
+                      )
+                    : showingSeries
+                    ? Align(
+                        alignment: Alignment.centerLeft,
+                        child: OutlinedButton.icon(
+                          onPressed: _disbandSelectedSeries,
+                          icon: const Icon(Icons.folder_off_outlined),
+                          label: const Text('解散所选系列'),
+                        ),
                       )
                     : Wrap(
                         spacing: 8,
@@ -1931,7 +2080,7 @@ class _HomePageState extends State<HomePage> {
                       ),
               ),
             Expanded(
-              child: entries.isEmpty
+              child: (showingSeries ? seriesItems.isEmpty : entries.isEmpty)
                   ? _empty()
                   : LayoutBuilder(
                       builder: (context, constraints) {
@@ -1949,12 +2098,12 @@ class _HomePageState extends State<HomePage> {
                                 crossAxisSpacing: 4,
                                 mainAxisSpacing: 4,
                               ),
-                          itemCount: displayItems.length,
-                          itemBuilder: (_, i) => switch (displayItems[i]) {
-                            WatchEntry entry => _entryCard(entry),
-                            List<WatchEntry> members => _seriesCard(members),
-                            _ => const SizedBox.shrink(),
-                          },
+                          itemCount: showingSeries
+                              ? seriesItems.length
+                              : entries.length,
+                          itemBuilder: (_, i) => showingSeries
+                              ? _seriesCard(seriesItems[i])
+                              : _entryCard(entries[i]),
                         );
                       },
                     ),
@@ -1969,10 +2118,30 @@ class _HomePageState extends State<HomePage> {
     padding: const EdgeInsets.only(right: 8),
     child: ChoiceChip(
       label: Text(label),
-      selected: filter == value,
+      selected: !seriesOnly && filter == value,
       onSelected: (_) => setState(() {
+        seriesOnly = false;
+        openSeriesId = null;
         filter = value;
         selectedIds.clear();
+        selectedSeriesIds.clear();
+        selecting = false;
+      }),
+    ),
+  );
+
+  Widget _seriesFilterChip() => Padding(
+    padding: const EdgeInsets.only(right: 8),
+    child: ChoiceChip(
+      label: const Text('系列'),
+      selected: seriesOnly,
+      onSelected: (_) => setState(() {
+        seriesOnly = true;
+        openSeriesId = null;
+        filter = null;
+        selectedIds.clear();
+        selectedSeriesIds.clear();
+        selecting = false;
       }),
     ),
   );
@@ -1999,30 +2168,71 @@ class _HomePageState extends State<HomePage> {
   );
 
   Widget _seriesCard(List<WatchEntry> members) {
-    final first = members.first;
+    final ordered = [...members]
+      ..sort((a, b) => _compareEntries(a, b, LibrarySort.firstWatch, false));
+    final first = ordered.first;
     final completed = members
         .where((entry) => entry.status == WatchStatus.completed)
         .length;
+    final starts = members.where((e) => e.firstWatchDate != null).toList()
+      ..sort((a, b) => a.firstWatchDate!.compareTo(b.firstWatchDate!));
+    final ends =
+        members
+            .where((e) => e.finishDate != null || e.dropDate != null)
+            .toList()
+          ..sort(
+            (a, b) => (b.finishDate ?? b.dropDate!).compareTo(
+              a.finishDate ?? a.dropDate!,
+            ),
+          );
+    final end = ends.isEmpty ? null : ends.first;
     return Card(
       child: InkWell(
         borderRadius: BorderRadius.circular(16),
-        onTap: () => _showSeries([...members]),
+        onTap: () => selecting
+            ? setState(() {
+                if (!selectedSeriesIds.add(first.seriesId)) {
+                  selectedSeriesIds.remove(first.seriesId);
+                }
+              })
+            : setState(() {
+                openSeriesId = first.seriesId;
+                query = '';
+              }),
         child: Padding(
           padding: const EdgeInsets.all(12),
           child: Row(
             children: [
-              Stack(
-                children: [
-                  Poster(url: first.coverUrl, width: 82, height: 118),
-                  Positioned(
-                    right: 3,
-                    bottom: 3,
-                    child: Icon(
-                      Icons.folder,
-                      color: Theme.of(context).colorScheme.primary,
-                    ),
-                  ),
-                ],
+              SizedBox(
+                width: 98,
+                height: 118,
+                child: Stack(
+                  children: [
+                    for (var i = ordered.take(4).length - 1; i >= 0; i--)
+                      Positioned(
+                        left: i * 5.0,
+                        top: i * 3.0,
+                        child: Poster(
+                          url: ordered[i].coverUrl,
+                          width: 82,
+                          height: 118 - i * 3.0,
+                        ),
+                      ),
+                    if (selecting)
+                      Positioned(
+                        top: 0,
+                        left: 0,
+                        child: Checkbox(
+                          value: selectedSeriesIds.contains(first.seriesId),
+                          onChanged: (_) => setState(() {
+                            if (!selectedSeriesIds.add(first.seriesId)) {
+                              selectedSeriesIds.remove(first.seriesId);
+                            }
+                          }),
+                        ),
+                      ),
+                  ],
+                ),
               ),
               const SizedBox(width: 12),
               Expanded(
@@ -2042,27 +2252,34 @@ class _HomePageState extends State<HomePage> {
                             ),
                           ),
                         ),
-                        PopupMenuButton<String>(
-                          tooltip: '系列操作',
-                          icon: const Icon(Icons.more_vert, size: 19),
-                          onSelected: (action) {
-                            if (action == 'rename') {
-                              unawaited(
-                                _renameSeries(first.seriesId, first.seriesName),
-                              );
-                            }
-                            if (action == 'ungroup') {
-                              unawaited(_ungroupSeries(first.seriesId));
-                            }
-                          },
-                          itemBuilder: (_) => const [
-                            PopupMenuItem(value: 'rename', child: Text('重命名')),
-                            PopupMenuItem(
-                              value: 'ungroup',
-                              child: Text('解散系列'),
-                            ),
-                          ],
-                        ),
+                        if (!selecting)
+                          PopupMenuButton<String>(
+                            tooltip: '系列操作',
+                            icon: const Icon(Icons.more_vert, size: 19),
+                            onSelected: (action) {
+                              if (action == 'rename') {
+                                unawaited(
+                                  _renameSeries(
+                                    first.seriesId,
+                                    first.seriesName,
+                                  ),
+                                );
+                              }
+                              if (action == 'ungroup') {
+                                unawaited(_ungroupSeries(first.seriesId));
+                              }
+                            },
+                            itemBuilder: (_) => const [
+                              PopupMenuItem(
+                                value: 'rename',
+                                child: Text('编辑系列'),
+                              ),
+                              PopupMenuItem(
+                                value: 'ungroup',
+                                child: Text('解散系列'),
+                              ),
+                            ],
+                          ),
                       ],
                     ),
                     const SizedBox(height: 8),
@@ -2073,13 +2290,16 @@ class _HomePageState extends State<HomePage> {
                       ),
                     ),
                     const Spacer(),
-                    Text(
-                      '点击展开',
-                      style: TextStyle(
-                        color: Theme.of(context).colorScheme.onSurfaceVariant,
-                        fontSize: 12,
+                    if (starts.isNotEmpty)
+                      Text(
+                        '开始：${_date(starts.first.firstWatchDate, starts.first.firstWatchPrecision)}',
+                        style: Theme.of(context).textTheme.bodySmall,
                       ),
-                    ),
+                    if (end != null)
+                      Text(
+                        '结束：${_date(end.finishDate ?? end.dropDate, end.finishDate != null ? end.finishPrecision : end.dropPrecision)}',
+                        style: Theme.of(context).textTheme.bodySmall,
+                      ),
                   ],
                 ),
               ),
@@ -2256,6 +2476,82 @@ class _HomePageState extends State<HomePage> {
     ),
   );
 
+  Future<void> _chooseThemeMode() async {
+    final selected = await showDialog<String>(
+      context: context,
+      builder: (dialogContext) => SimpleDialog(
+        title: const Text('深色模式'),
+        children: [
+          for (final option in const [
+            ('system', '跟随系统'),
+            ('light', '关闭'),
+            ('dark', '开启'),
+          ])
+            SimpleDialogOption(
+              onPressed: () => Navigator.pop(dialogContext, option.$1),
+              child: Text(option.$2),
+            ),
+        ],
+      ),
+    );
+    if (selected != null) {
+      await widget.store.setString('appearance.themeMode', selected);
+    }
+  }
+
+  Future<void> _chooseAccent() async {
+    await showDialog<void>(
+      context: context,
+      builder: (dialogContext) => AlertDialog(
+        title: const Text('配色方案'),
+        content: SizedBox(
+          width: 550,
+          child: Wrap(
+            spacing: 12,
+            runSpacing: 12,
+            children: [
+              for (final choice in _accentColors.where(
+                (e) => e.id != 'green' && e.id != 'purple',
+              ))
+                InkWell(
+                  onTap: () async {
+                    await widget.store.setString(
+                      'appearance.accent',
+                      choice.id,
+                    );
+                    if (dialogContext.mounted) Navigator.pop(dialogContext);
+                  },
+                  child: SizedBox(
+                    width: 82,
+                    child: Column(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        CircleAvatar(
+                          radius: 25,
+                          backgroundColor: choice.color,
+                          child:
+                              widget.store.getString('appearance.accent') ==
+                                  choice.id
+                              ? const Icon(Icons.check, color: Colors.white)
+                              : null,
+                        ),
+                        const SizedBox(height: 5),
+                        Text(
+                          choice.name,
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                        ),
+                      ],
+                    ),
+                  ),
+                ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+
   Widget _settings() => Center(
     child: ConstrainedBox(
       constraints: const BoxConstraints(maxWidth: 720),
@@ -2269,45 +2565,72 @@ class _HomePageState extends State<HomePage> {
           ),
           const SizedBox(height: 12),
           Card(
-            child: Padding(
-              padding: const EdgeInsets.all(16),
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  Text(
-                    '主题颜色',
-                    style: Theme.of(context).textTheme.titleMedium
-                        ?.copyWith(fontWeight: FontWeight.bold),
-                  ),
-                  const SizedBox(height: 12),
-                  Wrap(
-                    spacing: 8,
-                    runSpacing: 8,
-                    children: [
-                      for (final choice in _accentColors)
-                        Tooltip(
-                          message: choice.name,
-                          child: ChoiceChip(
-                            avatar: CircleAvatar(
-                              radius: 12,
-                              backgroundColor: choice.color,
-                            ),
-                            label: const SizedBox(width: 10, height: 24),
-                            selected:
-                                _accentFor(
-                                  widget.store.getString('appearance.accent'),
-                                ) ==
-                                choice.color,
-                            onSelected: (_) => widget.store.setString(
-                              'appearance.accent',
-                              choice.id,
-                            ),
-                          ),
-                        ),
-                    ],
+            child: Column(
+              children: [
+                ListTile(
+                  leading: const Icon(Icons.dark_mode_outlined),
+                  title: const Text('深色模式'),
+                  trailing: Text(switch (widget.store.getString(
+                    'appearance.themeMode',
+                  )) {
+                    'light' => '关闭',
+                    'dark' => '开启',
+                    _ => '跟随系统',
+                  }),
+                  onTap: _chooseThemeMode,
+                ),
+                const Divider(height: 1),
+                ListTile(
+                  leading: const Icon(Icons.palette_outlined),
+                  title: const Text('配色方案'),
+                  trailing: const Icon(Icons.chevron_right),
+                  onTap: _chooseAccent,
+                ),
+                if (!Platform.isIOS) ...[
+                  const Divider(height: 1),
+                  SwitchListTile(
+                    secondary: const Icon(Icons.auto_awesome_outlined),
+                    title: const Text('动态配色'),
+                    value:
+                        widget.store.getString('appearance.dynamicColor') ==
+                        'true',
+                    onChanged: (value) => unawaited(
+                      widget.store.setString(
+                        'appearance.dynamicColor',
+                        '$value',
+                      ),
+                    ),
                   ),
                 ],
-              ),
+                const Divider(height: 1),
+                SwitchListTile(
+                  secondary: const Icon(Icons.font_download_outlined),
+                  title: const Text('使用系统字体'),
+                  value:
+                      widget.store.getString('appearance.systemFont') == 'true',
+                  onChanged: (value) => unawaited(
+                    widget.store.setString('appearance.systemFont', '$value'),
+                  ),
+                ),
+                const Divider(height: 1),
+                SwitchListTile(
+                  secondary: const Icon(Icons.contrast_outlined),
+                  title: const Text('OLED 优化'),
+                  subtitle: const Text('深色模式下使用纯黑背景'),
+                  value: widget.store.getString('appearance.oled') == 'true',
+                  onChanged: (value) => unawaited(
+                    widget.store.setString('appearance.oled', '$value'),
+                  ),
+                ),
+                if (Platform.isMacOS) ...[
+                  const Divider(height: 1),
+                  const ListTile(
+                    leading: Icon(Icons.web_asset_outlined),
+                    title: Text('使用系统标题栏'),
+                    trailing: Text('已启用'),
+                  ),
+                ],
+              ],
             ),
           ),
           const SizedBox(height: 12),
@@ -2333,13 +2656,25 @@ class _HomePageState extends State<HomePage> {
                         widget.store.setString('appearance.defaultPage', value),
                   ),
                   _settingChoice(
-                    '默认记录视图',
-                    widget.store.getString('library.defaultView') == 'series'
-                        ? 'series'
-                        : 'all',
-                    const {'all': '全部作品', 'series': '按系列折叠'},
+                    '默认记录',
+                    widget.store.getString('library.defaultView').isEmpty
+                        ? 'all'
+                        : widget.store.getString('library.defaultView'),
+                    {
+                      'all': '全部',
+                      'series': '系列',
+                      for (final status in WatchStatus.values)
+                        'status:${status.name}': _statusName(status),
+                    },
                     (value) {
-                      setState(() => groupSeries = value == 'series');
+                      setState(() {
+                        seriesOnly = value == 'series';
+                        openSeriesId = null;
+                        filter = null;
+                        for (final status in WatchStatus.values) {
+                          if (value == 'status:${status.name}') filter = status;
+                        }
+                      });
                       unawaited(
                         widget.store.setString('library.defaultView', value),
                       );
@@ -2782,6 +3117,168 @@ class _HomePageState extends State<HomePage> {
               ),
             ],
           ],
+        ),
+      ),
+    );
+  }
+}
+
+class SeriesEditResult {
+  const SeriesEditResult(this.name, this.ids);
+  final String name;
+  final Set<String> ids;
+}
+
+class SeriesEditorPage extends StatefulWidget {
+  const SeriesEditorPage({
+    super.key,
+    required this.entries,
+    this.initialName = '',
+    this.selectedIds = const {},
+  });
+  final List<WatchEntry> entries;
+  final String initialName;
+  final Set<String> selectedIds;
+
+  @override
+  State<SeriesEditorPage> createState() => _SeriesEditorPageState();
+}
+
+class _SeriesEditorPageState extends State<SeriesEditorPage> {
+  late final TextEditingController nameController = TextEditingController(
+    text: widget.initialName,
+  );
+  late final Set<String> chosen = {...widget.selectedIds};
+  WatchStatus? filter;
+  String search = '';
+
+  @override
+  void dispose() {
+    nameController.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final visible =
+        widget.entries
+            .where(
+              (entry) =>
+                  (filter == null || entry.status == filter) &&
+                  (search.isEmpty ||
+                      '${entry.title} ${entry.originalTitle}'
+                          .toLowerCase()
+                          .contains(search.toLowerCase())),
+            )
+            .toList()
+          ..sort(
+            (a, b) => _compareEntries(a, b, LibrarySort.firstWatch, false),
+          );
+    return Scaffold(
+      appBar: AppBar(title: Text(widget.initialName.isEmpty ? '添加系列' : '编辑系列')),
+      body: Center(
+        child: ConstrainedBox(
+          constraints: const BoxConstraints(maxWidth: 720),
+          child: Column(
+            children: [
+              Padding(
+                padding: const EdgeInsets.fromLTRB(16, 12, 16, 8),
+                child: TextField(
+                  controller: nameController,
+                  maxLength: 60,
+                  decoration: const InputDecoration(labelText: '系列名称'),
+                ),
+              ),
+              Padding(
+                padding: const EdgeInsets.symmetric(horizontal: 16),
+                child: TextField(
+                  onChanged: (value) => setState(() => search = value),
+                  decoration: const InputDecoration(
+                    prefixIcon: Icon(Icons.search),
+                    hintText: '搜索作品',
+                  ),
+                ),
+              ),
+              SizedBox(
+                height: 54,
+                child: ListView(
+                  scrollDirection: Axis.horizontal,
+                  padding: const EdgeInsets.symmetric(horizontal: 16),
+                  children: [
+                    Padding(
+                      padding: const EdgeInsets.only(right: 8),
+                      child: ChoiceChip(
+                        label: const Text('全部'),
+                        selected: filter == null,
+                        onSelected: (_) => setState(() => filter = null),
+                      ),
+                    ),
+                    for (final status in WatchStatus.values)
+                      Padding(
+                        padding: const EdgeInsets.only(right: 8),
+                        child: ChoiceChip(
+                          label: Text(_statusName(status)),
+                          selected: filter == status,
+                          onSelected: (_) => setState(() => filter = status),
+                        ),
+                      ),
+                  ],
+                ),
+              ),
+              Expanded(
+                child: ListView.builder(
+                  itemCount: visible.length,
+                  itemBuilder: (context, index) {
+                    final entry = visible[index];
+                    return CheckboxListTile(
+                      value: chosen.contains(entry.id),
+                      onChanged: (value) => setState(() {
+                        if (value == true) {
+                          chosen.add(entry.id);
+                        } else {
+                          chosen.remove(entry.id);
+                        }
+                      }),
+                      secondary: Poster(
+                        url: entry.coverUrl,
+                        width: 40,
+                        height: 56,
+                      ),
+                      title: Text(entry.title),
+                      subtitle: Text(
+                        '${_statusName(entry.status)} · ${_date(entry.firstWatchDate, entry.firstWatchPrecision)}',
+                      ),
+                    );
+                  },
+                ),
+              ),
+              SafeArea(
+                top: false,
+                child: Padding(
+                  padding: const EdgeInsets.all(16),
+                  child: SizedBox(
+                    width: double.infinity,
+                    child: FilledButton(
+                      onPressed: () {
+                        final name = nameController.text.trim();
+                        if (name.isEmpty || chosen.isEmpty) {
+                          ScaffoldMessenger.of(context).showSnackBar(
+                            const SnackBar(content: Text('请填写系列名称并选择至少一部作品')),
+                          );
+                          return;
+                        }
+                        Navigator.pop(
+                          context,
+                          SeriesEditResult(name, {...chosen}),
+                        );
+                      },
+                      child: Text('保存系列 · ${chosen.length} 部作品'),
+                    ),
+                  ),
+                ),
+              ),
+            ],
+          ),
         ),
       ),
     );

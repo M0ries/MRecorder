@@ -34,6 +34,29 @@ void main() {
     expect(reopened.byId('second')?.title, 'second');
   });
 
+  test('daily backup keeps the dated snapshot through later writes', () async {
+    SharedPreferences.setMockInitialValues({});
+    final directory = await Directory.systemTemp.createTemp('mr-backup-test-');
+    addTearDown(() => directory.delete(recursive: true));
+    final store = await JournalStore.open(directory: directory);
+    WatchEntry record(DateTime? date) => WatchEntry(
+      id: 'dated',
+      title: '作品',
+      kind: WatchKind.anime,
+      status: WatchStatus.completed,
+      firstWatchDate: date,
+      updatedAt: DateTime.now().toUtc(),
+    );
+    await store.put(record(DateTime.utc(2025, 1, 2)));
+    await store.put(record(null));
+    await store.put(record(null));
+    final day = DateTime.now().toUtc().toIso8601String().substring(0, 10);
+    final backup = File('${directory.path}/mt_records_v1.json.before-$day.bak');
+    final saved = jsonDecode(await backup.readAsString()) as Map;
+    final entry = (saved['entries'] as List).single as Map;
+    expect(entry['firstWatchDate'], startsWith('2025-01-02'));
+  });
+
   test('record dates, rating and tombstone survive JSON round trip', () {
     final entry = WatchEntry(
       id: 'b123',
