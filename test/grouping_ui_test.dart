@@ -10,24 +10,88 @@ import 'package:memory_taker/model/watch_entry.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
 void main() {
-  testWidgets('series editor can search and select across statuses', (tester) async {
+  test('series card dates use one compact range', () {
+    expect(
+      seriesDateRange(
+        DateTime.utc(2026, 9, 10),
+        DatePrecision.day,
+        DateTime.utc(2026, 9, 15),
+        DatePrecision.day,
+      ),
+      '2026/9/10 → 9/15',
+    );
+    expect(
+      seriesDateRange(
+        DateTime.utc(2026, 9, 28),
+        DatePrecision.day,
+        null,
+        DatePrecision.day,
+      ),
+      '2026/9/28 →',
+    );
+    expect(
+      seriesDateRange(
+        DateTime.utc(2026, 9, 10),
+        DatePrecision.day,
+        DateTime.utc(2026, 9, 10),
+        DatePrecision.day,
+      ),
+      '2026/9/10',
+    );
+    expect(
+      seriesDateRange(
+        DateTime.utc(2024, 8),
+        DatePrecision.month,
+        DateTime.utc(2024, 8),
+        DatePrecision.month,
+      ),
+      '2024/8',
+    );
+  });
+
+  testWidgets('series editor can search and select across statuses', (
+    tester,
+  ) async {
     tester.view.physicalSize = const Size(1000, 800);
     tester.view.devicePixelRatio = 1;
     addTearDown(tester.view.resetPhysicalSize);
     addTearDown(tester.view.resetDevicePixelRatio);
     SeriesEditResult? saved;
     final entries = [
-      WatchEntry(id: 'a', title: '第一季', kind: WatchKind.anime,
-        status: WatchStatus.completed, updatedAt: DateTime.utc(2025)),
-      WatchEntry(id: 'b', title: '第二季', kind: WatchKind.anime,
-        status: WatchStatus.watching, updatedAt: DateTime.utc(2025)),
+      WatchEntry(
+        id: 'a',
+        title: '第一季',
+        kind: WatchKind.anime,
+        status: WatchStatus.completed,
+        updatedAt: DateTime.utc(2025),
+      ),
+      WatchEntry(
+        id: 'b',
+        title: '第二季',
+        kind: WatchKind.anime,
+        status: WatchStatus.watching,
+        updatedAt: DateTime.utc(2025),
+      ),
     ];
-    await tester.pumpWidget(MaterialApp(home: Builder(builder: (context) =>
-      Scaffold(body: TextButton(onPressed: () async {
-        saved = await Navigator.push<SeriesEditResult>(context,
-          MaterialPageRoute(builder: (_) => SeriesEditorPage(entries: entries)));
-      }, child: const Text('创建')),
-    ))));
+    await tester.pumpWidget(
+      MaterialApp(
+        home: Builder(
+          builder: (context) => Scaffold(
+            body: TextButton(
+              onPressed: () async {
+                saved = await Navigator.push<SeriesEditResult>(
+                  context,
+                  MaterialPageRoute(
+                    builder: (_) => SeriesEditorPage(entries: entries),
+                  ),
+                );
+              },
+              child: const Text('创建'),
+            ),
+          ),
+        ),
+      ),
+    );
     await tester.tap(find.text('创建'));
     await tester.pumpAndSettle();
     await tester.enterText(find.byType(TextField).first, '测试系列');
@@ -45,6 +109,56 @@ void main() {
     await tester.pumpAndSettle();
     expect(saved?.name, '测试系列');
     expect(saved?.ids, {'a', 'b'});
+  });
+
+  testWidgets('series name follows the earliest watched title until edited', (
+    tester,
+  ) async {
+    tester.view.physicalSize = const Size(1000, 800);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+    final entries = [
+      WatchEntry(
+        id: 'old',
+        title: '第一季 完整标题',
+        kind: WatchKind.anime,
+        status: WatchStatus.completed,
+        firstWatchDate: DateTime.utc(2025, 1),
+        updatedAt: DateTime.utc(2025),
+      ),
+      WatchEntry(
+        id: 'new',
+        title: '第二季 完整标题',
+        kind: WatchKind.anime,
+        status: WatchStatus.completed,
+        firstWatchDate: DateTime.utc(2025, 6),
+        updatedAt: DateTime.utc(2025),
+      ),
+    ];
+    await tester.pumpWidget(
+      MaterialApp(home: SeriesEditorPage(entries: entries)),
+    );
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('第二季 完整标题'));
+    await tester.pumpAndSettle();
+    expect(
+      tester.widget<TextField>(find.byType(TextField).first).controller?.text,
+      '第二季 完整标题',
+    );
+    await tester.tap(find.text('第一季 完整标题'));
+    await tester.pumpAndSettle();
+    expect(
+      tester.widget<TextField>(find.byType(TextField).first).controller?.text,
+      '第一季 完整标题',
+    );
+    await tester.enterText(find.byType(TextField).first, '我自己命名');
+    await tester.tap(find.text('第一季 完整标题'));
+    await tester.pumpAndSettle();
+    expect(
+      tester.widget<TextField>(find.byType(TextField).first).controller?.text,
+      '我自己命名',
+    );
   });
 
   testWidgets('series is separate and opens the same work cards', (
@@ -82,6 +196,13 @@ void main() {
             finishDate: DateTime.utc(2025, 7),
             updatedAt: DateTime.utc(2025),
           ),
+        WatchEntry(
+          id: 'solo',
+          title: '独立作品',
+          kind: WatchKind.anime,
+          status: WatchStatus.planned,
+          updatedAt: DateTime.utc(2026),
+        ),
       ]),
     );
 
@@ -95,11 +216,19 @@ void main() {
       ),
     );
     await tester.pumpAndSettle();
-    expect(find.text('第一季'), findsOneWidget);
-    expect(find.text('OVA'), findsOneWidget);
+    expect(find.text('无职转生'), findsOneWidget);
+    expect(find.text('独立作品'), findsOneWidget);
+    expect(find.text('第一季'), findsNothing);
+    await tester.enterText(find.byType(TextField).first, '第一季');
+    await tester.pumpAndSettle();
+    expect(find.text('无职转生'), findsOneWidget);
+    expect(find.text('独立作品'), findsNothing);
+    await tester.enterText(find.byType(TextField).first, '');
+    await tester.pumpAndSettle();
     await tester.tap(find.text('系列'));
     await tester.pumpAndSettle();
     expect(find.text('无职转生'), findsOneWidget);
+    expect(find.text('独立作品'), findsNothing);
     expect(find.text('第一季'), findsNothing);
     await tester.tap(find.text('无职转生'));
     await tester.pumpAndSettle();
@@ -109,12 +238,17 @@ void main() {
     await tester.pumpAndSettle();
     await tester.tap(find.text('全部'));
     await tester.pumpAndSettle();
+    expect(find.text('无职转生'), findsOneWidget);
+    expect(find.text('独立作品'), findsOneWidget);
+    expect(find.text('第一季'), findsNothing);
+    await tester.tap(find.text('看完'));
+    await tester.pumpAndSettle();
     expect(find.text('第一季'), findsOneWidget);
     expect(find.text('OVA'), findsOneWidget);
     expect(find.text('无职转生'), findsNothing);
     await tester.tap(find.text('统计'));
     await tester.pumpAndSettle();
     expect(find.text('年度回顾'), findsOneWidget);
-    expect(find.text('2'), findsWidgets);
+    expect(find.text('3'), findsWidgets);
   });
 }

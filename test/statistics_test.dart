@@ -1,3 +1,4 @@
+import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:memory_taker/features/statistics.dart';
 import 'package:memory_taker/model/watch_entry.dart';
@@ -28,6 +29,56 @@ WatchEntry entry(
 );
 
 void main() {
+  testWidgets('timeline wheel switches the month shown in its scroll window', (
+    tester,
+  ) async {
+    tester.view.physicalSize = const Size(1000, 900);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+    await tester.pumpWidget(
+      MaterialApp(
+        home: Scaffold(
+          body: StatisticsPage(
+            entries: [
+              entry(
+                '十一月作品',
+                status: WatchStatus.watching,
+                start: DateTime.utc(2026, 11, 22),
+              ),
+              entry(
+                '十月作品',
+                status: WatchStatus.watching,
+                start: DateTime.utc(2026, 10, 3),
+              ),
+            ],
+            onOpen: (_) {},
+          ),
+        ),
+      ),
+    );
+    await tester.ensureVisible(find.text('观看时间线'));
+    await tester.pumpAndSettle();
+    expect(
+      find.byKey(const ValueKey('timeline-events-2026-11')),
+      findsOneWidget,
+    );
+    expect(find.text('查看全部'), findsNothing);
+    await tester.drag(find.byType(ListWheelScrollView), const Offset(0, -80));
+    await tester.pumpAndSettle();
+    expect(
+      find.byKey(const ValueKey('timeline-events-2026-10')),
+      findsOneWidget,
+    );
+    expect(
+      find.descendant(
+        of: find.byKey(const ValueKey('timeline-events-2026-10')),
+        matching: find.text('十月作品'),
+      ),
+      findsOneWidget,
+    );
+  });
+
   test('series survives JSON backup without changing independent subjects', () {
     final first = entry(
       'season 1',
@@ -65,8 +116,12 @@ void main() {
         events
             .map((value) => formatWatchDate(value.date, value.precision))
             .toList(),
-        ['2025-08', '2024'],
+        ['2025/8', '2024'],
       );
+      expect(watchPeriods(events), [
+        (year: 2025, month: 8),
+        (year: 2024, month: null),
+      ]);
     },
   );
 

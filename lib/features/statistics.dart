@@ -10,6 +10,25 @@ class WatchEvent {
   final String label;
 }
 
+typedef WatchPeriod = ({int year, int? month});
+
+WatchPeriod periodForEvent(WatchEvent event) => (
+  year: event.date.year,
+  month: event.precision == DatePrecision.year ? null : event.date.month,
+);
+
+List<WatchPeriod> watchPeriods(Iterable<WatchEvent> events) {
+  final periods = events.map(periodForEvent).toSet().toList();
+  periods.sort((a, b) {
+    final yearOrder = b.year.compareTo(a.year);
+    if (yearOrder != 0) return yearOrder;
+    if (a.month == null) return b.month == null ? 0 : 1;
+    if (b.month == null) return -1;
+    return b.month!.compareTo(a.month!);
+  });
+  return periods;
+}
+
 class RecordIssue {
   const RecordIssue(this.entry, this.message);
   final WatchEntry entry;
@@ -20,8 +39,8 @@ String formatWatchDate(DateTime date, DatePrecision precision) =>
     precision == DatePrecision.year
     ? '${date.year}'
     : precision == DatePrecision.month
-    ? '${date.year}-${date.month.toString().padLeft(2, '0')}'
-    : '${date.year}-${date.month.toString().padLeft(2, '0')}-${date.day.toString().padLeft(2, '0')}';
+    ? '${date.year}/${date.month}'
+    : '${date.year}/${date.month}/${date.day}';
 
 List<WatchEvent> watchEvents(Iterable<WatchEntry> entries) {
   final events = <WatchEvent>[];
@@ -132,7 +151,7 @@ class StatisticsPage extends StatefulWidget {
 
 class _StatisticsPageState extends State<StatisticsPage> {
   int? year;
-  bool showAllEvents = false;
+  WatchPeriod? selectedPeriod;
   bool showAllIssues = false;
 
   @override
@@ -195,7 +214,7 @@ class _StatisticsPageState extends State<StatisticsPage> {
                   ],
                   onChanged: (value) => setState(() {
                     year = value;
-                    showAllEvents = false;
+                    selectedPeriod = null;
                   }),
                 ),
               ],
@@ -292,38 +311,7 @@ class _StatisticsPageState extends State<StatisticsPage> {
               ),
             ],
             const SizedBox(height: 16),
-            _section(
-              context,
-              '观看时间线',
-              Column(
-                children: [
-                  if (events.isEmpty) const ListTile(title: Text('还没有带日期的记录')),
-                  for (final event
-                      in (showAllEvents ? events : events.take(24)))
-                    ListTile(
-                      dense: true,
-                      title: Text(
-                        event.entry.title,
-                        maxLines: 1,
-                        overflow: TextOverflow.ellipsis,
-                      ),
-                      subtitle: Text(
-                        '${formatWatchDate(event.date, event.precision)} · ${event.label}',
-                      ),
-                      trailing: const Icon(Icons.chevron_right),
-                      onTap: () => widget.onOpen(event.entry),
-                    ),
-                  if (events.length > 24)
-                    TextButton(
-                      onPressed: () =>
-                          setState(() => showAllEvents = !showAllEvents),
-                      child: Text(
-                        showAllEvents ? '收起' : '查看全部 ${events.length} 条',
-                      ),
-                    ),
-                ],
-              ),
-            ),
+            _section(context, '观看时间线', _timelinePanel(events)),
             const SizedBox(height: 16),
             _section(
               context,
@@ -358,6 +346,103 @@ class _StatisticsPageState extends State<StatisticsPage> {
             ),
           ],
         ),
+      ),
+    );
+  }
+
+  Widget _timelinePanel(List<WatchEvent> events) {
+    if (events.isEmpty) return const ListTile(title: Text('还没有带日期的记录'));
+    final periods = watchPeriods(events);
+    final active = periods.contains(selectedPeriod)
+        ? selectedPeriod!
+        : periods.first;
+    final current = events
+        .where((event) => periodForEvent(event) == active)
+        .toList();
+    final colors = Theme.of(context).colorScheme;
+    return SizedBox(
+      height: 360,
+      child: Row(
+        children: [
+          SizedBox(
+            width: 88,
+            child: ListWheelScrollView.useDelegate(
+              key: ValueKey('timeline-month-wheel-${year ?? 'all'}'),
+              itemExtent: 62,
+              diameterRatio: 1.8,
+              physics: const FixedExtentScrollPhysics(),
+              overAndUnderCenterOpacity: 0.45,
+              onSelectedItemChanged: (index) {
+                if (index >= 0 && index < periods.length) {
+                  setState(() => selectedPeriod = periods[index]);
+                }
+              },
+              childDelegate: ListWheelChildBuilderDelegate(
+                childCount: periods.length,
+                builder: (context, index) {
+                  final period = periods[index];
+                  final selected = period == active;
+                  return Center(
+                    child: Container(
+                      width: 82,
+                      padding: const EdgeInsets.symmetric(vertical: 5),
+                      decoration: BoxDecoration(
+                        color: selected ? colors.primaryContainer : null,
+                        borderRadius: BorderRadius.circular(10),
+                      ),
+                      child: Column(
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          Text(
+                            '${period.year}',
+                            style: TextStyle(
+                              fontWeight: selected
+                                  ? FontWeight.bold
+                                  : FontWeight.normal,
+                            ),
+                          ),
+                          Text(
+                            period.month == null ? '未记月' : '${period.month} 月',
+                            style: Theme.of(context).textTheme.bodySmall
+                                ?.copyWith(
+                                  color: selected
+                                      ? colors.onPrimaryContainer
+                                      : colors.onSurfaceVariant,
+                                ),
+                          ),
+                        ],
+                      ),
+                    ),
+                  );
+                },
+              ),
+            ),
+          ),
+          const VerticalDivider(width: 16),
+          Expanded(
+            child: ListView.builder(
+              key: ValueKey('timeline-events-${active.year}-${active.month}'),
+              itemCount: current.length,
+              itemBuilder: (context, index) {
+                final event = current[index];
+                return ListTile(
+                  dense: true,
+                  contentPadding: const EdgeInsets.symmetric(horizontal: 8),
+                  title: Text(
+                    event.entry.title,
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                  ),
+                  subtitle: Text(
+                    '${formatWatchDate(event.date, event.precision)} · ${event.label}',
+                  ),
+                  trailing: const Icon(Icons.chevron_right),
+                  onTap: () => widget.onOpen(event.entry),
+                );
+              },
+            ),
+          ),
+        ],
       ),
     );
   }

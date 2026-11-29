@@ -274,6 +274,85 @@ int _compareEntries(
       : result;
 }
 
+String _slashDate(DateTime value, DatePrecision precision) =>
+    switch (precision) {
+      DatePrecision.year => '${value.year}',
+      DatePrecision.month => '${value.year}/${value.month}',
+      DatePrecision.day => '${value.year}/${value.month}/${value.day}',
+    };
+
+String seriesDateRange(
+  DateTime? start,
+  DatePrecision startPrecision,
+  DateTime? end,
+  DatePrecision endPrecision,
+) {
+  if (start == null && end == null) return '';
+  if (start == null) return '截至 ${_slashDate(end!, endPrecision)}';
+  final first = _slashDate(start, startPrecision);
+  if (end == null) return '$first →';
+  final last = _slashDate(end, endPrecision);
+  if (first == last) return first;
+  final shortEnd =
+      start.year == end.year &&
+          startPrecision != DatePrecision.year &&
+          endPrecision != DatePrecision.year
+      ? endPrecision == DatePrecision.month
+            ? '${end.month}'
+            : '${end.month}/${end.day}'
+      : last;
+  return '$first → $shortEnd';
+}
+
+DateTime? _libraryItemDate(Object item, LibrarySort sort) {
+  final entries = item is WatchEntry ? [item] : item as List<WatchEntry>;
+  final dates = <DateTime>[];
+  for (final entry in entries) {
+    final date = switch (sort) {
+      LibrarySort.updated => entry.updatedAt,
+      LibrarySort.firstWatch => entry.firstWatchDate,
+      LibrarySort.finish => entry.finishDate ?? entry.dropDate,
+      LibrarySort.lastWatch => entry.lastWatchAt,
+      LibrarySort.title => null,
+    };
+    if (date != null) dates.add(date);
+  }
+  if (dates.isEmpty) return null;
+  dates.sort();
+  return sort == LibrarySort.firstWatch ? dates.first : dates.last;
+}
+
+int _compareLibraryItems(
+  Object a,
+  Object b,
+  LibrarySort sort,
+  bool descending,
+) {
+  if (a is WatchEntry && b is WatchEntry) {
+    return _compareEntries(a, b, sort, descending);
+  }
+  String title(Object item) => item is WatchEntry
+      ? item.title
+      : (item as List<WatchEntry>).first.seriesName;
+  int compareTitle() {
+    final result = title(a).compareTo(title(b));
+    return descending ? -result : result;
+  }
+
+  if (sort == LibrarySort.title) return compareTitle();
+  final first = _libraryItemDate(a, sort);
+  final second = _libraryItemDate(b, sort);
+  if (first == null && second == null) return compareTitle();
+  if (first == null) return 1;
+  if (second == null) return -1;
+  final result = first.compareTo(second);
+  return result == 0
+      ? compareTitle()
+      : descending
+      ? -result
+      : result;
+}
+
 class HomePage extends StatefulWidget {
   const HomePage({
     super.key,
@@ -1777,6 +1856,7 @@ class _HomePageState extends State<HomePage> {
         .toList();
     entries.sort((a, b) => _compareEntries(a, b, sort, sortDescending));
     final showingSeries = seriesOnly && openSeriesId == null;
+    final showingAll = !seriesOnly && filter == null && openSeriesId == null;
     final seriesItems = allSeries.values
         .where(
           (members) =>
@@ -1790,17 +1870,20 @@ class _HomePageState extends State<HomePage> {
               ),
         )
         .toList();
-    seriesItems.sort(
-      (a, b) => a.first.seriesName.compareTo(b.first.seriesName),
-    );
-    final allSeriesSelected =
-        seriesItems.isNotEmpty &&
-        seriesItems.every(
-          (members) => selectedSeriesIds.contains(members.first.seriesId),
-        );
+    final displayItems = <Object>[
+      if (showingSeries || showingAll) ...seriesItems,
+      if (!showingSeries)
+        ...entries.where((entry) => !showingAll || entry.seriesId.isEmpty),
+    ]..sort((a, b) => _compareLibraryItems(a, b, sort, sortDescending));
     final allVisibleSelected =
-        entries.isNotEmpty &&
-        entries.every((entry) => selectedIds.contains(entry.id));
+        displayItems.isNotEmpty &&
+        displayItems.every(
+          (item) => item is WatchEntry
+              ? selectedIds.contains(item.id)
+              : selectedSeriesIds.contains(
+                  (item as List<WatchEntry>).first.seriesId,
+                ),
+        );
     return Center(
       child: ConstrainedBox(
         constraints: const BoxConstraints(maxWidth: 1180),
@@ -1813,51 +1896,41 @@ class _HomePageState extends State<HomePage> {
                   Expanded(
                     child: Text(
                       selecting
-                          ? showingSeries
-                                ? '已选 ${selectedSeriesIds.length} 个系列'
-                                : '已选 ${selectedIds.length} 条'
+                          ? '已选 ${selectedIds.length} 部作品 · ${selectedSeriesIds.length} 个系列'
                           : openSeriesId != null
                           ? allSeries[openSeriesId]!.first.seriesName
                           : showingSeries
                           ? '${seriesItems.length} 个系列'
-                          : '${widget.store.entries.length} 部作品',
+                          : showingAll
+                          ? '${widget.store.entries.length} 部作品 · ${allSeries.length} 个系列'
+                          : '${entries.length} 部作品',
                       style: Theme.of(context).textTheme.titleLarge
                           ?.copyWith(fontWeight: FontWeight.bold),
                     ),
                   ),
                   if (selecting) ...[
                     TextButton(
-                      onPressed:
-                          (showingSeries
-                              ? seriesItems.isEmpty
-                              : entries.isEmpty)
+                      onPressed: displayItems.isEmpty
                           ? null
                           : () => setState(() {
-                              if (showingSeries) {
-                                if (allSeriesSelected) {
-                                  selectedSeriesIds.removeAll(
-                                    seriesItems.map((e) => e.first.seriesId),
-                                  );
-                                } else {
-                                  selectedSeriesIds.addAll(
-                                    seriesItems.map((e) => e.first.seriesId),
-                                  );
-                                }
-                              } else if (allVisibleSelected) {
+                              final visibleEntries = displayItems
+                                  .whereType<WatchEntry>();
+                              final visibleSeries = displayItems
+                                  .whereType<List<WatchEntry>>()
+                                  .map((members) => members.first.seriesId);
+                              if (allVisibleSelected) {
                                 selectedIds.removeAll(
-                                  entries.map((entry) => entry.id),
+                                  visibleEntries.map((e) => e.id),
                                 );
+                                selectedSeriesIds.removeAll(visibleSeries);
                               } else {
                                 selectedIds.addAll(
-                                  entries.map((entry) => entry.id),
+                                  visibleEntries.map((e) => e.id),
                                 );
+                                selectedSeriesIds.addAll(visibleSeries);
                               }
                             }),
-                      child: Text(
-                        (showingSeries ? allSeriesSelected : allVisibleSelected)
-                            ? '取消当前选择'
-                            : '全选当前结果',
-                      ),
+                      child: Text(allVisibleSelected ? '取消当前选择' : '全选当前结果'),
                     ),
                     IconButton(
                       tooltip: '退出批量处理',
@@ -1951,7 +2024,9 @@ class _HomePageState extends State<HomePage> {
             Padding(
               padding: const EdgeInsets.symmetric(horizontal: 20, vertical: 8),
               child: TextField(
-                key: ValueKey('library-search-${openSeriesId ?? (seriesOnly ? 'series' : 'works')}'),
+                key: ValueKey(
+                  'library-search-${openSeriesId ?? (seriesOnly ? 'series' : 'works')}',
+                ),
                 onChanged: (v) => setState(() {
                   query = v;
                   selectedIds.clear();
@@ -1980,107 +2055,110 @@ class _HomePageState extends State<HomePage> {
             if (selecting)
               Padding(
                 padding: const EdgeInsets.fromLTRB(20, 4, 20, 8),
-                child:
-                    (showingSeries
-                        ? selectedSeriesIds.isEmpty
-                        : selectedIds.isEmpty)
+                child: (selectedSeriesIds.isEmpty && selectedIds.isEmpty)
                     ? const Align(
                         alignment: Alignment.centerLeft,
                         child: Text('点击卡片选择'),
-                      )
-                    : showingSeries
-                    ? Align(
-                        alignment: Alignment.centerLeft,
-                        child: OutlinedButton.icon(
-                          onPressed: _disbandSelectedSeries,
-                          icon: const Icon(Icons.folder_off_outlined),
-                          label: const Text('解散所选系列'),
-                        ),
                       )
                     : Wrap(
                         spacing: 8,
                         runSpacing: 8,
                         crossAxisAlignment: WrapCrossAlignment.center,
                         children: [
-                          PopupMenuButton<WatchStatus>(
-                            tooltip: '批量修改状态',
-                            onSelected: (value) => unawaited(
-                              _applyBulk(
-                                (entry, at) => entry.copyWith(
-                                  status: value,
-                                  updatedAt: at,
+                          if (selectedSeriesIds.isNotEmpty)
+                            OutlinedButton.icon(
+                              onPressed: _disbandSelectedSeries,
+                              icon: const Icon(Icons.folder_off_outlined),
+                              label: const Text('解散所选系列'),
+                            ),
+                          if (selectedIds.isNotEmpty) ...[
+                            PopupMenuButton<WatchStatus>(
+                              tooltip: '批量修改状态',
+                              onSelected: (value) => unawaited(
+                                _applyBulk(
+                                  (entry, at) => entry.copyWith(
+                                    status: value,
+                                    updatedAt: at,
+                                  ),
                                 ),
                               ),
+                              itemBuilder: (_) => [
+                                for (final value in WatchStatus.values)
+                                  PopupMenuItem(
+                                    value: value,
+                                    child: Text(_statusName(value)),
+                                  ),
+                              ],
+                              child: const Chip(label: Text('修改状态 ▾')),
                             ),
-                            itemBuilder: (_) => [
-                              for (final value in WatchStatus.values)
+                            PopupMenuButton<WatchKind>(
+                              tooltip: '批量修改类型',
+                              onSelected: (value) => unawaited(
+                                _applyBulk(
+                                  (entry, at) => entry.copyWith(
+                                    kind: value,
+                                    updatedAt: at,
+                                  ),
+                                ),
+                              ),
+                              itemBuilder: (_) => [
+                                for (final value in WatchKind.values)
+                                  PopupMenuItem(
+                                    value: value,
+                                    child: Text(_kindName(value)),
+                                  ),
+                              ],
+                              child: const Chip(label: Text('修改类型 ▾')),
+                            ),
+                            PopupMenuButton<bool>(
+                              tooltip: '批量修改收藏',
+                              onSelected: (value) => unawaited(
+                                _applyBulk(
+                                  (entry, at) => entry.copyWith(
+                                    favorite: value,
+                                    updatedAt: at,
+                                  ),
+                                ),
+                              ),
+                              itemBuilder: (_) => const [
+                                PopupMenuItem(value: true, child: Text('加入收藏')),
                                 PopupMenuItem(
-                                  value: value,
-                                  child: Text(_statusName(value)),
+                                  value: false,
+                                  child: Text('取消收藏'),
                                 ),
-                            ],
-                            child: const Chip(label: Text('修改状态 ▾')),
-                          ),
-                          PopupMenuButton<WatchKind>(
-                            tooltip: '批量修改类型',
-                            onSelected: (value) => unawaited(
-                              _applyBulk(
-                                (entry, at) =>
-                                    entry.copyWith(kind: value, updatedAt: at),
+                              ],
+                              child: const Chip(label: Text('收藏 ▾')),
+                            ),
+                            OutlinedButton.icon(
+                              onPressed: () => _chooseSeries(_selectedEntries),
+                              icon: const Icon(
+                                Icons.create_new_folder_outlined,
                               ),
+                              label: const Text('加入系列'),
                             ),
-                            itemBuilder: (_) => [
-                              for (final value in WatchKind.values)
-                                PopupMenuItem(
-                                  value: value,
-                                  child: Text(_kindName(value)),
-                                ),
-                            ],
-                            child: const Chip(label: Text('修改类型 ▾')),
-                          ),
-                          PopupMenuButton<bool>(
-                            tooltip: '批量修改收藏',
-                            onSelected: (value) => unawaited(
-                              _applyBulk(
-                                (entry, at) => entry.copyWith(
-                                  favorite: value,
-                                  updatedAt: at,
-                                ),
+                            TextButton(
+                              onPressed: () =>
+                                  _writeSeries(_selectedEntries, '', ''),
+                              child: const Text('移出系列'),
+                            ),
+                            OutlinedButton.icon(
+                              onPressed: () => unawaited(
+                                _exportRecords(selection: _selectedEntries),
                               ),
+                              icon: const Icon(Icons.ios_share_outlined),
+                              label: const Text('导出所选'),
                             ),
-                            itemBuilder: (_) => const [
-                              PopupMenuItem(value: true, child: Text('加入收藏')),
-                              PopupMenuItem(value: false, child: Text('取消收藏')),
-                            ],
-                            child: const Chip(label: Text('收藏 ▾')),
-                          ),
-                          OutlinedButton.icon(
-                            onPressed: () => _chooseSeries(_selectedEntries),
-                            icon: const Icon(Icons.create_new_folder_outlined),
-                            label: const Text('加入系列'),
-                          ),
-                          TextButton(
-                            onPressed: () =>
-                                _writeSeries(_selectedEntries, '', ''),
-                            child: const Text('移出系列'),
-                          ),
-                          OutlinedButton.icon(
-                            onPressed: () => unawaited(
-                              _exportRecords(selection: _selectedEntries),
+                            TextButton.icon(
+                              onPressed: _deleteSelected,
+                              icon: const Icon(Icons.delete_outline),
+                              label: const Text('删除所选作品'),
                             ),
-                            icon: const Icon(Icons.ios_share_outlined),
-                            label: const Text('导出所选'),
-                          ),
-                          TextButton.icon(
-                            onPressed: _deleteSelected,
-                            icon: const Icon(Icons.delete_outline),
-                            label: const Text('删除所选'),
-                          ),
+                          ],
                         ],
                       ),
               ),
             Expanded(
-              child: (showingSeries ? seriesItems.isEmpty : entries.isEmpty)
+              child: displayItems.isEmpty
                   ? _empty()
                   : LayoutBuilder(
                       builder: (context, constraints) {
@@ -2098,12 +2176,12 @@ class _HomePageState extends State<HomePage> {
                                 crossAxisSpacing: 4,
                                 mainAxisSpacing: 4,
                               ),
-                          itemCount: showingSeries
-                              ? seriesItems.length
-                              : entries.length,
-                          itemBuilder: (_, i) => showingSeries
-                              ? _seriesCard(seriesItems[i])
-                              : _entryCard(entries[i]),
+                          itemCount: displayItems.length,
+                          itemBuilder: (_, i) => switch (displayItems[i]) {
+                            WatchEntry entry => _entryCard(entry),
+                            List<WatchEntry> members => _seriesCard(members),
+                            _ => const SizedBox.shrink(),
+                          },
                         );
                       },
                     ),
@@ -2157,11 +2235,17 @@ class _HomePageState extends State<HomePage> {
         ),
         const SizedBox(height: 12),
         Text(
-          query.isEmpty && filter == null ? '还没有记录' : '没有匹配的记录',
+          query.isEmpty && seriesOnly
+              ? '还没有系列'
+              : query.isEmpty && filter == null
+              ? '还没有记录'
+              : '没有匹配的记录',
           style: Theme.of(context).textTheme.titleMedium,
         ),
         const SizedBox(height: 4),
-        if (query.isEmpty && filter == null)
+        if (query.isEmpty && seriesOnly)
+          const Text('点击“添加”创建系列')
+        else if (query.isEmpty && filter == null)
           const Text('从 Bangumi 搜索，或手动添加一部作品'),
       ],
     ),
@@ -2290,15 +2374,23 @@ class _HomePageState extends State<HomePage> {
                       ),
                     ),
                     const Spacer(),
-                    if (starts.isNotEmpty)
+                    if (starts.isNotEmpty || end != null)
                       Text(
-                        '开始：${_date(starts.first.firstWatchDate, starts.first.firstWatchPrecision)}',
-                        style: Theme.of(context).textTheme.bodySmall,
-                      ),
-                    if (end != null)
-                      Text(
-                        '结束：${_date(end.finishDate ?? end.dropDate, end.finishDate != null ? end.finishPrecision : end.dropPrecision)}',
-                        style: Theme.of(context).textTheme.bodySmall,
+                        seriesDateRange(
+                          starts.isEmpty ? null : starts.first.firstWatchDate,
+                          starts.isEmpty
+                              ? DatePrecision.day
+                              : starts.first.firstWatchPrecision,
+                          end?.finishDate ?? end?.dropDate,
+                          end?.finishDate != null
+                              ? end!.finishPrecision
+                              : end?.dropPrecision ?? DatePrecision.day,
+                        ),
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: Theme.of(context).textTheme.bodySmall?.copyWith(
+                          color: Theme.of(context).colorScheme.onSurfaceVariant,
+                        ),
                       ),
                   ],
                 ),
@@ -3149,8 +3241,46 @@ class _SeriesEditorPageState extends State<SeriesEditorPage> {
     text: widget.initialName,
   );
   late final Set<String> chosen = {...widget.selectedIds};
+  late bool nameEdited = widget.initialName.isNotEmpty;
   WatchStatus? filter;
   String search = '';
+
+  String _suggestName() {
+    final selected = [
+      for (final id in chosen)
+        for (final entry in widget.entries)
+          if (entry.id == id) entry,
+    ];
+    if (selected.isEmpty) return '';
+    final dated = selected
+        .where((entry) => entry.firstWatchDate != null)
+        .toList();
+    if (dated.isNotEmpty) {
+      dated.sort(
+        (a, b) => _compareEntries(a, b, LibrarySort.firstWatch, false),
+      );
+      return dated.first.title;
+    }
+    final ordered = selected
+        .where((entry) => entry.historyOrder != null)
+        .toList();
+    if (ordered.isNotEmpty) {
+      ordered.sort((a, b) => a.historyOrder!.compareTo(b.historyOrder!));
+      return ordered.first.title;
+    }
+    return selected.first.title;
+  }
+
+  void _toggleChosen(WatchEntry entry, bool selected) {
+    setState(() {
+      if (selected) {
+        chosen.add(entry.id);
+      } else {
+        chosen.remove(entry.id);
+      }
+      if (!nameEdited) nameController.text = _suggestName();
+    });
+  }
 
   @override
   void dispose() {
@@ -3185,6 +3315,7 @@ class _SeriesEditorPageState extends State<SeriesEditorPage> {
                 padding: const EdgeInsets.fromLTRB(16, 12, 16, 8),
                 child: TextField(
                   controller: nameController,
+                  onChanged: (_) => nameEdited = true,
                   maxLength: 60,
                   decoration: const InputDecoration(labelText: '系列名称'),
                 ),
@@ -3232,13 +3363,7 @@ class _SeriesEditorPageState extends State<SeriesEditorPage> {
                     final entry = visible[index];
                     return CheckboxListTile(
                       value: chosen.contains(entry.id),
-                      onChanged: (value) => setState(() {
-                        if (value == true) {
-                          chosen.add(entry.id);
-                        } else {
-                          chosen.remove(entry.id);
-                        }
-                      }),
+                      onChanged: (value) => _toggleChosen(entry, value == true),
                       secondary: Poster(
                         url: entry.coverUrl,
                         width: 40,
