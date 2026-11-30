@@ -535,6 +535,7 @@ class _StatisticsPageState extends State<StatisticsPage> {
             child: ListView.builder(
               key: const ValueKey('timeline-all-events'),
               controller: _eventScroll,
+              padding: const EdgeInsets.only(bottom: 318),
               itemExtent: _timelineItemExtent,
               itemCount: events.length,
               itemBuilder: (context, index) {
