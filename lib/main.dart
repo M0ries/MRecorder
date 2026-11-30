@@ -11,6 +11,7 @@ import 'package:path_provider/path_provider.dart';
 import 'package:url_launcher/url_launcher.dart';
 
 import 'data/bangumi.dart';
+import 'data/bangumi_error.dart';
 import 'data/bangumi_metadata_sync.dart';
 import 'data/bangumi_personal_sync.dart';
 import 'data/content_cache.dart';
@@ -323,18 +324,17 @@ String seriesDateRange(
   return '$first → $compactEnd';
 }
 
-String _normalizedWorkTitle(String title) => title
-    .toLowerCase()
-    .replaceAll(RegExp(r'[\s\u3000·・!！?？。、，,.:：\-—_（）()\[\]【】]+'), '');
+String _normalizedWorkTitle(String title) => title.toLowerCase().replaceAll(
+  RegExp(r'[\s\u3000·・!！?？。、，,.:：\-—_（）()\[\]【】]+'),
+  '',
+);
 
 List<WatchEntry> matchingBangumiEntries(
   Iterable<WatchEntry> entries,
   BangumiSubject subject,
 ) {
   final visible = entries.where((entry) => !entry.deleted).toList();
-  final byId = visible
-      .where((entry) => entry.bangumiId == subject.id)
-      .toList();
+  final byId = visible.where((entry) => entry.bangumiId == subject.id).toList();
   if (byId.isNotEmpty) return byId;
   final names = {
     _normalizedWorkTitle(subject.title),
@@ -611,7 +611,11 @@ class _HomePageState extends State<HomePage> {
       }
     } catch (error) {
       if (mounted) {
-        setState(() => bangumiPersonalStatus = 'Bangumi 登录失败：$error');
+        setState(
+          () => bangumiPersonalStatus = error is BangumiRequestException
+              ? '$error'
+              : 'Bangumi 登录失败：$error',
+        );
       }
       return;
     } finally {
@@ -3852,9 +3856,8 @@ class _EntryEditorState extends State<EntryEditor> {
         )
         .toList();
     if (sessions.length > 99) {
-      ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(content: Text('最多记录 100 刷')),
-      );
+      ScaffoldMessenger.of(context)
+          .showSnackBar(const SnackBar(content: Text('最多记录 100 刷')));
       return;
     }
     for (var i = 0; i < sessions.length; i++) {

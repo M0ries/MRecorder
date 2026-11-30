@@ -1,5 +1,6 @@
 import '../model/watch_entry.dart';
 import 'bangumi.dart';
+import 'bangumi_error.dart';
 import 'journal_store.dart';
 
 class BangumiMetadataResult {
@@ -33,17 +34,27 @@ class BangumiMetadataSync {
       final batch = ids.skip(offset).take(16).toList();
       final subjects = <BangumiSubject?>[];
       for (var part = 0; part < batch.length; part += 4) {
+        final partIds = batch.skip(part).take(4).toList();
+        var temporaryFailures = 0;
+        BangumiRequestException? lastTemporaryFailure;
         subjects.addAll(
           await Future.wait(
-            batch.skip(part).take(4).map((id) async {
+            partIds.map((id) async {
               try {
                 return await api.detail(id, refresh: force);
+              } on BangumiRequestException catch (error) {
+                if (error.isTemporary) {
+                  temporaryFailures++;
+                  lastTemporaryFailure = error;
+                }
+                return null;
               } catch (_) {
                 return null;
               }
             }),
           ),
         );
+        if (temporaryFailures == partIds.length) throw lastTemporaryFailure!;
       }
       final changes = <WatchEntry>[];
       for (var i = 0; i < batch.length; i++) {

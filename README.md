@@ -8,9 +8,9 @@
 
 | 设备 | 文件 | 安装方式 |
 | --- | --- | --- |
-| macOS | `MR_macos_1.4.0.dmg` | 打开后将 MRecorder 拖入“应用程序” |
-| Windows | `MR_windows_1.4.0.exe` | 运行安装程序 |
-| iPhone / iPad | `MR_ios_unsigned_1.4.0.ipa` | 未签名包，需自行签名后安装 |
+| macOS | `MR_macos_1.4.1.dmg` | 打开后将 MRecorder 拖入“应用程序” |
+| Windows | `MR_windows_1.4.1.exe` | 运行安装程序 |
+| iPhone / iPad | `MR_ios_unsigned_1.4.1.ipa` | 未签名包，需自行签名后安装 |
 
 macOS 安装包未公证，首次打开可能需要在系统设置中确认。iOS/iPadOS 包不能直接安装到普通设备。
 

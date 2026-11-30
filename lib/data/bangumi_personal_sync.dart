@@ -1,7 +1,9 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 
 import '../model/watch_entry.dart';
+import 'bangumi_error.dart';
 import 'journal_store.dart';
 
 enum BangumiConflictResolution { keepUnresolved, preferLocal, preferBangumi }
@@ -17,8 +19,10 @@ class BangumiSyncResult {
 }
 
 class BangumiPersonalClient {
-  BangumiPersonalClient(this.token);
+  BangumiPersonalClient(this.token, {Uri? apiBase})
+    : apiBase = apiBase ?? Uri.parse('https://api.bgm.tv');
   final String token;
+  final Uri apiBase;
   static final HttpClient _http = HttpClient()
     ..connectionTimeout = const Duration(seconds: 12);
 
@@ -27,14 +31,35 @@ class BangumiPersonalClient {
     String path, [
     Map<String, dynamic>? body,
   ]) async {
-    final req = await _http.openUrl(
-      method,
-      Uri.parse('https://api.bgm.tv$path'),
-    );
+    final readable = method == 'GET';
+    for (var attempt = 0; ; attempt++) {
+      try {
+        return await _requestOnce(method, path, body);
+      } on BangumiRequestException catch (error) {
+        if (!readable || !error.isTemporary || attempt >= 2) rethrow;
+      } on SocketException {
+        if (!readable || attempt >= 2) rethrow;
+      } on HttpException {
+        if (!readable || attempt >= 2) rethrow;
+      } on TimeoutException {
+        if (!readable || attempt >= 2) rethrow;
+      }
+      await Future<void>.delayed(
+        Duration(milliseconds: attempt == 0 ? 350 : 900),
+      );
+    }
+  }
+
+  Future<dynamic> _requestOnce(
+    String method,
+    String path,
+    Map<String, dynamic>? body,
+  ) async {
+    final req = await _http.openUrl(method, apiBase.resolve(path));
     req.headers.set(HttpHeaders.authorizationHeader, 'Bearer $token');
     req.headers.set(
       HttpHeaders.userAgentHeader,
-      'MRecorder/1.3.2 (https://github.com/M0ries/MRecorder)',
+      'MRecorder/1.4.1 (https://github.com/M0ries/MRecorder)',
     );
     req.headers.set(HttpHeaders.acceptHeader, 'application/json');
     if (body != null) {
@@ -49,9 +74,7 @@ class BangumiPersonalClient {
       throw StateError('Bangumi 授权失败，请检查令牌和收藏权限');
     }
     if (response.statusCode < 200 || response.statusCode >= 300) {
-      throw HttpException(
-        'Bangumi HTTP ${response.statusCode}: ${content.length > 160 ? content.substring(0, 160) : content}',
-      );
+      throw BangumiRequestException(response.statusCode);
     }
     return content.isEmpty ? null : jsonDecode(content);
   }
