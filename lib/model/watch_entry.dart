@@ -7,6 +7,56 @@ enum WatchStatus { planned, watching, completed, paused, dropped }
 
 enum DatePrecision { year, month, day }
 
+class RewatchSession {
+  const RewatchSession({
+    this.startDate,
+    this.startPrecision = DatePrecision.day,
+    this.endDate,
+    this.endPrecision = DatePrecision.day,
+  });
+
+  final DateTime? startDate;
+  final DatePrecision startPrecision;
+  final DateTime? endDate;
+  final DatePrecision endPrecision;
+
+  RewatchSession copyWith({
+    DateTime? startDate,
+    DatePrecision? startPrecision,
+    DateTime? endDate,
+    DatePrecision? endPrecision,
+    bool clearStart = false,
+    bool clearEnd = false,
+  }) => RewatchSession(
+    startDate: clearStart ? null : startDate ?? this.startDate,
+    startPrecision: startPrecision ?? this.startPrecision,
+    endDate: clearEnd ? null : endDate ?? this.endDate,
+    endPrecision: endPrecision ?? this.endPrecision,
+  );
+
+  Map<String, dynamic> toJson() => {
+    'startDate': startDate?.toIso8601String(),
+    'startPrecision': startPrecision.name,
+    'endDate': endDate?.toIso8601String(),
+    'endPrecision': endPrecision.name,
+  };
+
+  factory RewatchSession.fromJson(Map<String, dynamic> json) {
+    DateTime? date(dynamic value) =>
+        value is String ? DateTime.tryParse(value) : null;
+    DatePrecision precision(dynamic value) => DatePrecision.values.firstWhere(
+      (item) => item.name == value,
+      orElse: () => DatePrecision.day,
+    );
+    return RewatchSession(
+      startDate: date(json['startDate']),
+      startPrecision: precision(json['startPrecision']),
+      endDate: date(json['endDate']),
+      endPrecision: precision(json['endPrecision']),
+    );
+  }
+}
+
 String newEntryId() {
   final bytes = List<int>.generate(16, (_) => Random.secure().nextInt(256));
   return 'm${bytes.map((v) => v.toRadixString(16).padLeft(2, '0')).join()}';
@@ -31,6 +81,7 @@ class WatchEntry {
     this.dropPrecision = DatePrecision.day,
     this.rewatchDates = const [],
     this.rewatchDatePrecisions = const [],
+    this.rewatchSessions,
     this.historyOrder,
     this.rating,
     this.favorite = false,
@@ -63,6 +114,25 @@ class WatchEntry {
   final DatePrecision dropPrecision;
   final List<DateTime> rewatchDates;
   final List<DatePrecision> rewatchDatePrecisions;
+  final List<RewatchSession>? rewatchSessions;
+
+  List<RewatchSession> get effectiveRewatchSessions {
+    if (rewatchSessions != null) return rewatchSessions!;
+    return [
+      for (var i = 0; i < rewatchDates.length; i++)
+        RewatchSession(
+          startDate: rewatchDates[i],
+          startPrecision: i < rewatchDatePrecisions.length
+              ? rewatchDatePrecisions[i]
+              : DatePrecision.day,
+          endDate: rewatchDates[i],
+          endPrecision: i < rewatchDatePrecisions.length
+              ? rewatchDatePrecisions[i]
+              : DatePrecision.day,
+        ),
+    ];
+  }
+
   final int? historyOrder;
   final double? rating;
   final bool favorite;
@@ -98,6 +168,7 @@ class WatchEntry {
     DatePrecision? dropPrecision,
     List<DateTime>? rewatchDates,
     List<DatePrecision>? rewatchDatePrecisions,
+    List<RewatchSession>? rewatchSessions,
     int? historyOrder,
     double? rating,
     bool? favorite,
@@ -130,6 +201,7 @@ class WatchEntry {
     dropPrecision: dropPrecision ?? this.dropPrecision,
     rewatchDates: rewatchDates ?? this.rewatchDates,
     rewatchDatePrecisions: rewatchDatePrecisions ?? this.rewatchDatePrecisions,
+    rewatchSessions: rewatchSessions ?? this.rewatchSessions,
     historyOrder: historyOrder ?? this.historyOrder,
     rating: rating ?? this.rating,
     favorite: favorite ?? this.favorite,
@@ -147,43 +219,61 @@ class WatchEntry {
     deleted: deleted ?? this.deleted,
   );
 
-  Map<String, dynamic> toJson() => {
-    'schemaVersion': 1,
-    'id': id,
-    'bangumiId': bangumiId,
-    'title': title,
-    'originalTitle': originalTitle,
-    'summary': summary,
-    'coverUrl': coverUrl,
-    // Keep the legacy kind readable by older clients while storing OVA as a type.
-    'kind': kind == WatchKind.ova ? WatchKind.anime.name : kind.name,
-    'mediaSubtype': kind == WatchKind.ova ? 'ova' : '',
-    'ovaOverride': kind == WatchKind.ova,
-    'status': status.name,
-    'firstWatchDate': firstWatchDate?.toIso8601String(),
-    'firstWatchPrecision': firstWatchPrecision.name,
-    'finishDate': finishDate?.toIso8601String(),
-    'finishPrecision': finishPrecision.name,
-    'dropDate': dropDate?.toIso8601String(),
-    'dropPrecision': dropPrecision.name,
-    'rewatchDates': rewatchDates.map((e) => e.toIso8601String()).toList(),
-    'rewatchDatePrecisions': rewatchDatePrecisions.map((e) => e.name).toList(),
-    'historyOrder': historyOrder,
-    'rating': rating,
-    'favorite': favorite,
-    'notes': notes,
-    'bangumiComment': bangumiComment,
-    'episode': episode,
-    'episodeCount': episodeCount,
-    'episodeCountManual': episodeCountManual,
-    'progressMs': progressMs,
-    'lastWatchAt': lastWatchAt?.toIso8601String(),
-    'kazumiSource': kazumiSource,
-    'seriesId': seriesId,
-    'seriesName': seriesName,
-    'updatedAt': updatedAt.toIso8601String(),
-    'deleted': deleted,
-  };
+  Map<String, dynamic> toJson() {
+    final sessions = effectiveRewatchSessions;
+    final legacyDates = sessions
+        .map((session) => session.endDate ?? session.startDate)
+        .whereType<DateTime>()
+        .toList();
+    final legacyPrecisions = sessions
+        .where(
+          (session) => session.endDate != null || session.startDate != null,
+        )
+        .map(
+          (session) => session.endDate != null
+              ? session.endPrecision.name
+              : session.startPrecision.name,
+        )
+        .toList();
+    return {
+      'schemaVersion': 1,
+      'id': id,
+      'bangumiId': bangumiId,
+      'title': title,
+      'originalTitle': originalTitle,
+      'summary': summary,
+      'coverUrl': coverUrl,
+      // Keep the legacy kind readable by older clients while storing OVA as a type.
+      'kind': kind == WatchKind.ova ? WatchKind.anime.name : kind.name,
+      'mediaSubtype': kind == WatchKind.ova ? 'ova' : '',
+      'ovaOverride': kind == WatchKind.ova,
+      'status': status.name,
+      'firstWatchDate': firstWatchDate?.toIso8601String(),
+      'firstWatchPrecision': firstWatchPrecision.name,
+      'finishDate': finishDate?.toIso8601String(),
+      'finishPrecision': finishPrecision.name,
+      'dropDate': dropDate?.toIso8601String(),
+      'dropPrecision': dropPrecision.name,
+      'rewatchDates': legacyDates.map((e) => e.toIso8601String()).toList(),
+      'rewatchDatePrecisions': legacyPrecisions,
+      'rewatchSessions': sessions.map((session) => session.toJson()).toList(),
+      'historyOrder': historyOrder,
+      'rating': rating,
+      'favorite': favorite,
+      'notes': notes,
+      'bangumiComment': bangumiComment,
+      'episode': episode,
+      'episodeCount': episodeCount,
+      'episodeCountManual': episodeCountManual,
+      'progressMs': progressMs,
+      'lastWatchAt': lastWatchAt?.toIso8601String(),
+      'kazumiSource': kazumiSource,
+      'seriesId': seriesId,
+      'seriesName': seriesName,
+      'updatedAt': updatedAt.toIso8601String(),
+      'deleted': deleted,
+    };
+  }
 
   static DateTime? _date(dynamic value) =>
       value is String && value.isNotEmpty ? DateTime.tryParse(value) : null;
@@ -242,6 +332,15 @@ class WatchEntry {
           (json['rewatchDatePrecisions'] as List? ?? const [])
               .map(_precision)
               .toList(),
+      rewatchSessions: json.containsKey('rewatchSessions')
+          ? (json['rewatchSessions'] as List? ?? const [])
+                .whereType<Map>()
+                .map(
+                  (item) =>
+                      RewatchSession.fromJson(Map<String, dynamic>.from(item)),
+                )
+                .toList()
+          : null,
       historyOrder: (json['historyOrder'] as num?)?.toInt(),
       rating: (json['rating'] as num?)?.toDouble(),
       favorite: json['favorite'] == true,

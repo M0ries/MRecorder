@@ -10,6 +10,79 @@ import 'package:memory_taker/model/watch_entry.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
 void main() {
+  testWidgets(
+    'recent watch pins a series with a watching member even when reversed',
+    (tester) async {
+      tester.view.physicalSize = const Size(550, 1000);
+      tester.view.devicePixelRatio = 1;
+      addTearDown(tester.view.resetPhysicalSize);
+      addTearDown(tester.view.resetDevicePixelRatio);
+      SharedPreferences.setMockInitialValues({
+        'updates.autoCheck': 'false',
+        'bangumi.autoRefresh': 'false',
+      });
+      FlutterSecureStorage.setMockInitialValues({});
+      final directory = await tester.runAsync(
+        () => Directory.systemTemp.createTemp('mr-recent-test-'),
+      );
+      if (directory == null) throw StateError('No temp directory');
+      addTearDown(() => directory.delete(recursive: true));
+      final store = await tester.runAsync(
+        () => JournalStore.open(directory: directory),
+      );
+      if (store == null) throw StateError('No store');
+      await tester.runAsync(
+        () => store.putAll([
+          WatchEntry(
+            id: 'group',
+            title: '在看成员',
+            kind: WatchKind.anime,
+            status: WatchStatus.watching,
+            seriesId: 'series',
+            seriesName: '在看系列',
+            firstWatchDate: DateTime.utc(2025),
+            updatedAt: DateTime.utc(2025),
+          ),
+          WatchEntry(
+            id: 'done',
+            title: '已看作品',
+            kind: WatchKind.anime,
+            status: WatchStatus.completed,
+            firstWatchDate: DateTime.utc(2026, 9, 28),
+            finishDate: DateTime.utc(2026, 10, 3),
+            lastWatchAt: DateTime.utc(2026, 11),
+            updatedAt: DateTime.utc(2026, 11),
+          ),
+        ]),
+      );
+      await tester.pumpWidget(
+        MemoryTaker(
+          store: store,
+          passwords: DavPasswordStore(),
+          mtPassword: '',
+          kazumiPassword: '',
+          currentVersion: '1.3.7',
+        ),
+      );
+      await tester.pumpAndSettle();
+      expect(find.text('2026/9/28 → 2026/10/3'), findsOneWidget);
+      await tester.tap(find.byTooltip('按时间排序'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('最近观看'));
+      await tester.pumpAndSettle();
+      expect(
+        tester.getTopLeft(find.text('在看系列')).dy,
+        lessThan(tester.getTopLeft(find.text('已看作品')).dy),
+      );
+      await tester.tap(find.byTooltip('当前：从新到旧，点击反转'));
+      await tester.pumpAndSettle();
+      expect(
+        tester.getTopLeft(find.text('在看系列')).dy,
+        lessThan(tester.getTopLeft(find.text('已看作品')).dy),
+      );
+    },
+  );
+
   test('series card dates use one compact range', () {
     expect(
       seriesDateRange(
@@ -18,7 +91,7 @@ void main() {
         DateTime.utc(2026, 9, 15),
         DatePrecision.day,
       ),
-      '2026/9/10 → 9/15',
+      '2026/9/10 → 2026/9/15',
     );
     expect(
       seriesDateRange(

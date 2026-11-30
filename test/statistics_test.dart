@@ -29,7 +29,7 @@ WatchEntry entry(
 );
 
 void main() {
-  testWidgets('timeline wheel switches the month shown in its scroll window', (
+  testWidgets('timeline scroll stays continuous and updates its month wheel', (
     tester,
   ) async {
     tester.view.physicalSize = const Size(1000, 900);
@@ -41,16 +41,18 @@ void main() {
         home: Scaffold(
           body: StatisticsPage(
             entries: [
-              entry(
-                '十一月作品',
-                status: WatchStatus.watching,
-                start: DateTime.utc(2026, 11, 22),
-              ),
-              entry(
-                '十月作品',
-                status: WatchStatus.watching,
-                start: DateTime.utc(2026, 10, 3),
-              ),
+              for (var day = 1; day <= 8; day++)
+                entry(
+                  '十一月作品$day',
+                  status: WatchStatus.watching,
+                  start: DateTime.utc(2026, 11, day),
+                ),
+              for (var day = 1; day <= 8; day++)
+                entry(
+                  '十月作品$day',
+                  status: WatchStatus.watching,
+                  start: DateTime.utc(2026, 10, day),
+                ),
             ],
             onOpen: (_) {},
           ),
@@ -59,22 +61,27 @@ void main() {
     );
     await tester.ensureVisible(find.text('观看时间线'));
     await tester.pumpAndSettle();
+    final list = find.byKey(const ValueKey('timeline-all-events'));
+    expect(list, findsOneWidget);
     expect(
-      find.byKey(const ValueKey('timeline-events-2026-11')),
+      find.byKey(const ValueKey('timeline-active-2026-11')),
       findsOneWidget,
     );
     expect(find.text('查看全部'), findsNothing);
-    await tester.drag(find.byType(ListWheelScrollView), const Offset(0, -80));
+    await tester.drag(list, const Offset(0, -650));
     await tester.pumpAndSettle();
     expect(
-      find.byKey(const ValueKey('timeline-events-2026-10')),
+      find.byKey(const ValueKey('timeline-active-2026-10')),
       findsOneWidget,
     );
     expect(
-      find.descendant(
-        of: find.byKey(const ValueKey('timeline-events-2026-10')),
-        matching: find.text('十月作品'),
-      ),
+      find.descendant(of: list, matching: find.text('十月作品8')),
+      findsWidgets,
+    );
+    await tester.drag(find.byType(ListWheelScrollView), const Offset(0, 80));
+    await tester.pumpAndSettle();
+    expect(
+      find.byKey(const ValueKey('timeline-active-2026-11')),
       findsOneWidget,
     );
   });
@@ -151,5 +158,26 @@ void main() {
     );
     expect(issues.where((issue) => issue.message == '结束日期早于开始日期').length, 1);
     expect(issues.where((issue) => issue.message == '已看集数超过总集数').length, 1);
+  });
+
+  test('rewatch ranges create start and finish events without double counting a same-day legacy date', () {
+    final record = entry('rewatched', start: DateTime.utc(2025, 1)).copyWith(
+      rewatchSessions: [
+        RewatchSession(
+          startDate: DateTime.utc(2026, 1, 2),
+          endDate: DateTime.utc(2026, 1, 2),
+        ),
+        RewatchSession(
+          startDate: DateTime.utc(2026, 2, 1),
+          endDate: DateTime.utc(2026, 2, 7),
+        ),
+      ],
+    );
+    final events = watchEvents([record]);
+    expect(events.where((event) => event.countsRewatch).length, 2);
+    expect(
+      events.map((event) => event.label),
+      containsAll(['2刷', '3刷开始', '3刷看完']),
+    );
   });
 }

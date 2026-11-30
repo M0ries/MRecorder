@@ -111,6 +111,53 @@ void main() {
     expect(legacy.rewatchDatePrecisions, isEmpty);
   });
 
+  test('legacy rewatch date becomes a same-day session and new ranges survive JSON', () {
+    final legacy = WatchEntry(
+      id: 'rewatch',
+      title: '作品',
+      kind: WatchKind.anime,
+      status: WatchStatus.completed,
+      rewatchDates: [DateTime.utc(2025, 8, 8)],
+      updatedAt: DateTime.utc(2026),
+    ).toJson()..remove('rewatchSessions');
+    final old = WatchEntry.fromJson(legacy);
+    expect(
+      old.effectiveRewatchSessions.single.startDate,
+      DateTime.utc(2025, 8, 8),
+    );
+    expect(
+      old.effectiveRewatchSessions.single.endDate,
+      DateTime.utc(2025, 8, 8),
+    );
+
+    final updated = old.copyWith(
+      rewatchSessions: [
+        old.effectiveRewatchSessions.single,
+        RewatchSession(
+          startDate: DateTime.utc(2026, 2, 3),
+          endDate: DateTime.utc(2026, 2, 7),
+        ),
+      ],
+    );
+    final decoded = WatchEntry.fromJson(updated.toJson());
+    expect(decoded.effectiveRewatchSessions.length, 2);
+    expect(
+      decoded.effectiveRewatchSessions.last.startDate,
+      DateTime.utc(2026, 2, 3),
+    );
+    expect(
+      decoded.effectiveRewatchSessions.last.endDate,
+      DateTime.utc(2026, 2, 7),
+    );
+    expect(decoded.rewatchDates.length, 2);
+
+    final cleared = WatchEntry.fromJson(
+      updated.copyWith(rewatchSessions: const []).toJson(),
+    );
+    expect(cleared.effectiveRewatchSessions, isEmpty);
+    expect(cleared.rewatchDates, isEmpty);
+  });
+
   test(
     'Bangumi refresh preserves journal fields and custom episode count',
     () async {

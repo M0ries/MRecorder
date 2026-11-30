@@ -3,11 +3,18 @@ import 'package:flutter/material.dart';
 import '../model/watch_entry.dart';
 
 class WatchEvent {
-  const WatchEvent(this.entry, this.date, this.precision, this.label);
+  const WatchEvent(
+    this.entry,
+    this.date,
+    this.precision,
+    this.label, {
+    this.countsRewatch = false,
+  });
   final WatchEntry entry;
   final DateTime date;
   final DatePrecision precision;
   final String label;
+  final bool countsRewatch;
 }
 
 typedef WatchPeriod = ({int year, int? month});
@@ -54,17 +61,47 @@ List<WatchEvent> watchEvents(Iterable<WatchEntry> entries) {
     if (entry.dropDate case final date?) {
       events.add(WatchEvent(entry, date, entry.dropPrecision, '弃坑'));
     }
-    for (var i = 0; i < entry.rewatchDates.length; i++) {
-      events.add(
-        WatchEvent(
-          entry,
-          entry.rewatchDates[i],
-          i < entry.rewatchDatePrecisions.length
-              ? entry.rewatchDatePrecisions[i]
-              : DatePrecision.day,
-          '二刷',
-        ),
-      );
+    final sessions = entry.effectiveRewatchSessions;
+    for (var i = 0; i < sessions.length; i++) {
+      final session = sessions[i];
+      final count = i + 2;
+      if (session.startDate != null &&
+          session.endDate != null &&
+          session.startDate!.isAtSameMomentAs(session.endDate!) &&
+          session.startPrecision == session.endPrecision) {
+        events.add(
+          WatchEvent(
+            entry,
+            session.startDate!,
+            session.startPrecision,
+            '$count刷',
+            countsRewatch: true,
+          ),
+        );
+      } else {
+        if (session.startDate case final start?) {
+          events.add(
+            WatchEvent(
+              entry,
+              start,
+              session.startPrecision,
+              '$count刷开始',
+              countsRewatch: true,
+            ),
+          );
+        }
+        if (session.endDate case final end?) {
+          events.add(
+            WatchEvent(
+              entry,
+              end,
+              session.endPrecision,
+              '$count刷看完',
+              countsRewatch: session.startDate == null,
+            ),
+          );
+        }
+      }
     }
   }
   events.sort((a, b) {
@@ -126,6 +163,20 @@ List<RecordIssue> checkRecords(Iterable<WatchEntry> entries) {
         issues.add(RecordIssue(entry, '结束日期早于开始日期'));
       }
     }
+    for (var i = 0; i < entry.effectiveRewatchSessions.length; i++) {
+      final session = entry.effectiveRewatchSessions[i];
+      if (session.startDate != null &&
+          session.endDate != null &&
+          _latest(session.endDate!, session.endPrecision).isBefore(
+            DateTime.utc(
+              session.startDate!.year,
+              session.startDate!.month,
+              session.startDate!.day,
+            ),
+          )) {
+        issues.add(RecordIssue(entry, '${i + 2}刷结束日期早于开始日期'));
+      }
+    }
     if (entry.bangumiId case final id?) {
       if (byBangumi[id]!.length > 1 && byBangumi[id]!.first.id != entry.id) {
         issues.add(RecordIssue(entry, '可能与另一条记录重复关联 Bangumi'));
@@ -150,9 +201,46 @@ class StatisticsPage extends StatefulWidget {
 }
 
 class _StatisticsPageState extends State<StatisticsPage> {
+  static const double _timelineItemExtent = 72;
+  final ScrollController _eventScroll = ScrollController();
+  final FixedExtentScrollController _periodScroll =
+      FixedExtentScrollController();
+  List<WatchEvent> _timelineEvents = const [];
+  List<WatchPeriod> _timelinePeriods = const [];
+  bool _movingPeriodFromEvents = false;
   int? year;
   WatchPeriod? selectedPeriod;
   bool showAllIssues = false;
+
+  @override
+  void initState() {
+    super.initState();
+    _eventScroll.addListener(_syncPeriodFromEvents);
+  }
+
+  @override
+  void dispose() {
+    _eventScroll.dispose();
+    _periodScroll.dispose();
+    super.dispose();
+  }
+
+  void _syncPeriodFromEvents() {
+    if (_timelineEvents.isEmpty || !_eventScroll.hasClients) return;
+    final index = (_eventScroll.offset / _timelineItemExtent).floor().clamp(
+      0,
+      _timelineEvents.length - 1,
+    );
+    final period = periodForEvent(_timelineEvents[index]);
+    if (selectedPeriod == period) return;
+    setState(() => selectedPeriod = period);
+    final wheelIndex = _timelinePeriods.indexOf(period);
+    if (wheelIndex >= 0 && _periodScroll.hasClients) {
+      _movingPeriodFromEvents = true;
+      _periodScroll.jumpToItem(wheelIndex);
+      _movingPeriodFromEvents = false;
+    }
+  }
 
   @override
   Widget build(BuildContext context) {
@@ -169,7 +257,7 @@ class _StatisticsPageState extends State<StatisticsPage> {
     final issues = checkRecords(entries);
     final started = events.where((event) => event.label == '开始').length;
     final finished = events.where((event) => event.label == '看完').length;
-    final rewatches = events.where((event) => event.label == '二刷').length;
+    final rewatches = events.where((event) => event.countsRewatch).length;
     final completedByMonth = List<int>.filled(12, 0);
     var yearOnlyCompletions = 0;
     for (final event in events.where((event) => event.label == '看完')) {
@@ -215,6 +303,10 @@ class _StatisticsPageState extends State<StatisticsPage> {
                   onChanged: (value) => setState(() {
                     year = value;
                     selectedPeriod = null;
+                    WidgetsBinding.instance.addPostFrameCallback((_) {
+                      if (_eventScroll.hasClients) _eventScroll.jumpTo(0);
+                      if (_periodScroll.hasClients) _periodScroll.jumpToItem(0);
+                    });
                   }),
                 ),
               ],
@@ -351,30 +443,45 @@ class _StatisticsPageState extends State<StatisticsPage> {
   }
 
   Widget _timelinePanel(List<WatchEvent> events) {
-    if (events.isEmpty) return const ListTile(title: Text('还没有带日期的记录'));
+    _timelineEvents = events;
+    if (events.isEmpty) {
+      _timelinePeriods = const [];
+      return const ListTile(title: Text('还没有带日期的记录'));
+    }
     final periods = watchPeriods(events);
+    _timelinePeriods = periods;
     final active = periods.contains(selectedPeriod)
         ? selectedPeriod!
         : periods.first;
-    final current = events
-        .where((event) => periodForEvent(event) == active)
-        .toList();
     final colors = Theme.of(context).colorScheme;
     return SizedBox(
-      height: 360,
+      height: 390,
       child: Row(
         children: [
           SizedBox(
             width: 88,
             child: ListWheelScrollView.useDelegate(
               key: ValueKey('timeline-month-wheel-${year ?? 'all'}'),
+              controller: _periodScroll,
               itemExtent: 62,
               diameterRatio: 1.8,
               physics: const FixedExtentScrollPhysics(),
               overAndUnderCenterOpacity: 0.45,
               onSelectedItemChanged: (index) {
-                if (index >= 0 && index < periods.length) {
-                  setState(() => selectedPeriod = periods[index]);
+                if (_movingPeriodFromEvents ||
+                    index < 0 ||
+                    index >= periods.length) {
+                  return;
+                }
+                final period = periods[index];
+                if (selectedPeriod != period) {
+                  setState(() => selectedPeriod = period);
+                }
+                final eventIndex = events.indexWhere(
+                  (event) => periodForEvent(event) == period,
+                );
+                if (eventIndex >= 0 && _eventScroll.hasClients) {
+                  _eventScroll.jumpTo(eventIndex * _timelineItemExtent);
                 }
               },
               childDelegate: ListWheelChildBuilderDelegate(
@@ -384,6 +491,11 @@ class _StatisticsPageState extends State<StatisticsPage> {
                   final selected = period == active;
                   return Center(
                     child: Container(
+                      key: selected
+                          ? ValueKey(
+                              'timeline-active-${period.year}-${period.month}',
+                            )
+                          : null,
                       width: 82,
                       padding: const EdgeInsets.symmetric(vertical: 5),
                       decoration: BoxDecoration(
@@ -421,10 +533,12 @@ class _StatisticsPageState extends State<StatisticsPage> {
           const VerticalDivider(width: 16),
           Expanded(
             child: ListView.builder(
-              key: ValueKey('timeline-events-${active.year}-${active.month}'),
-              itemCount: current.length,
+              key: const ValueKey('timeline-all-events'),
+              controller: _eventScroll,
+              itemExtent: _timelineItemExtent,
+              itemCount: events.length,
               itemBuilder: (context, index) {
-                final event = current[index];
+                final event = events[index];
                 return ListTile(
                   dense: true,
                   contentPadding: const EdgeInsets.symmetric(horizontal: 8),
