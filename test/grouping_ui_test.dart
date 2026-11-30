@@ -3,6 +3,7 @@ import 'dart:io';
 import 'package:flutter/material.dart';
 import 'package:flutter_secure_storage/flutter_secure_storage.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:memory_taker/data/bangumi.dart';
 import 'package:memory_taker/data/dav_password_store.dart';
 import 'package:memory_taker/data/journal_store.dart';
 import 'package:memory_taker/main.dart';
@@ -50,6 +51,9 @@ void main() {
             status: WatchStatus.completed,
             firstWatchDate: DateTime.utc(2026, 9, 28),
             finishDate: DateTime.utc(2026, 10, 3),
+            rewatchSessions: [
+              RewatchSession(startDate: DateTime.utc(2026, 11, 1)),
+            ],
             lastWatchAt: DateTime.utc(2026, 11),
             updatedAt: DateTime.utc(2026, 11),
           ),
@@ -65,7 +69,8 @@ void main() {
         ),
       );
       await tester.pumpAndSettle();
-      expect(find.text('2026/9/28 → 2026/10/3'), findsOneWidget);
+      expect(find.text('2026/9/28 → 10/3'), findsOneWidget);
+      expect(find.text('2'), findsOneWidget);
       await tester.tap(find.byTooltip('按时间排序'));
       await tester.pumpAndSettle();
       await tester.tap(find.text('最近观看'));
@@ -91,7 +96,7 @@ void main() {
         DateTime.utc(2026, 9, 15),
         DatePrecision.day,
       ),
-      '2026/9/10 → 2026/9/15',
+      '2026/9/10 → 9/15',
     );
     expect(
       seriesDateRange(
@@ -119,6 +124,51 @@ void main() {
         DatePrecision.month,
       ),
       '2024/8',
+    );
+    expect(
+      seriesDateRange(
+        DateTime.utc(2025, 12, 29),
+        DatePrecision.day,
+        DateTime.utc(2026, 1, 3),
+        DatePrecision.day,
+      ),
+      '2025/12/29 → 2026/1/3',
+    );
+  });
+
+  test('Bangumi selection finds an existing manual record without confusing seasons', () {
+    const subject = BangumiSubject(
+      id: 42,
+      title: '孤独摇滚！',
+      originalTitle: 'ぼっち・ざ・ろっく！',
+      summary: '',
+      coverUrl: '',
+      type: 2,
+      episodeCount: 12,
+    );
+    WatchEntry work(String id, String title, {int? bangumiId}) => WatchEntry(
+      id: id,
+      title: title,
+      bangumiId: bangumiId,
+      kind: WatchKind.anime,
+      status: WatchStatus.completed,
+      updatedAt: DateTime.utc(2026),
+    );
+    final manual = work('manual', '孤独摇滚');
+    final nextSeason = work('next', '孤独摇滚 第2季');
+    expect(
+      matchingBangumiEntries([manual, nextSeason], subject).map((e) => e.id),
+      ['manual'],
+    );
+    final linked = work('linked', '自定义标题', bangumiId: 42);
+    expect(
+      matchingBangumiEntries([manual, linked], subject).map((e) => e.id),
+      ['linked'],
+    );
+    expect(
+      matchingBangumiEntries([manual, work('copy', '孤独摇滚！')], subject)
+          .length,
+      2,
     );
   });
 

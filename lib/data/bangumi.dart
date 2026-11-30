@@ -62,7 +62,7 @@ class BangumiClient {
       );
       request.headers.set(
         HttpHeaders.userAgentHeader,
-        'MRecorder/1.3.2 (https://github.com/M0ries/MRecorder)',
+        'MRecorder/1.4.0 (https://github.com/M0ries/MRecorder)',
       );
       request.headers.set(HttpHeaders.acceptHeader, 'application/json');
       if (token.isNotEmpty) {

@@ -97,4 +97,31 @@ void main() {
       expect(find.text('作品名称 *'), findsOneWidget);
     },
   );
+
+  testWidgets('rewatch editor stops at 100 total watches', (tester) async {
+    tester.view.physicalSize = const Size(850, 1300);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+    await tester.pumpWidget(
+      MaterialApp(
+        home: EntryEditor(
+          entry: _entry(WatchStatus.completed).copyWith(
+            rewatchSessions: List.generate(
+              99,
+              (_) => RewatchSession(startDate: DateTime.utc(2026, 1, 1)),
+            ),
+          ),
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+    final add = tester.widget<TextButton>(
+      find.ancestor(
+        of: find.text('添加'),
+        matching: find.byType(TextButton),
+      ).first,
+    );
+    expect(add.onPressed, isNull);
+  });
 }

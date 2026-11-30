@@ -313,7 +313,38 @@ String seriesDateRange(
   if (end == null) return '$first →';
   final last = _slashDate(end, endPrecision);
   if (first == last) return first;
-  return '$first → $last';
+  final compactEnd = start.year == end.year
+      ? switch (endPrecision) {
+          DatePrecision.year => '${end.year}',
+          DatePrecision.month => '${end.month}',
+          DatePrecision.day => '${end.month}/${end.day}',
+        }
+      : last;
+  return '$first → $compactEnd';
+}
+
+String _normalizedWorkTitle(String title) => title
+    .toLowerCase()
+    .replaceAll(RegExp(r'[\s\u3000·・!！?？。、，,.:：\-—_（）()\[\]【】]+'), '');
+
+List<WatchEntry> matchingBangumiEntries(
+  Iterable<WatchEntry> entries,
+  BangumiSubject subject,
+) {
+  final visible = entries.where((entry) => !entry.deleted).toList();
+  final byId = visible
+      .where((entry) => entry.bangumiId == subject.id)
+      .toList();
+  if (byId.isNotEmpty) return byId;
+  final names = {
+    _normalizedWorkTitle(subject.title),
+    _normalizedWorkTitle(subject.originalTitle),
+  }..remove('');
+  return visible.where((entry) {
+    if (entry.bangumiId != null) return false;
+    return names.contains(_normalizedWorkTitle(entry.title)) ||
+        names.contains(_normalizedWorkTitle(entry.originalTitle));
+  }).toList();
 }
 
 DateTime? _libraryItemDate(Object item, LibrarySort sort) {
@@ -1532,9 +1563,42 @@ class _HomePageState extends State<HomePage> {
         ),
       );
       if (subject == null || !mounted) return;
-      final existing = widget.store.byBangumiId(subject.id);
-      if (existing != null) {
-        await _edit(existing);
+      final matches = matchingBangumiEntries(widget.store.entries, subject);
+      if (matches.isNotEmpty) {
+        WatchEntry? existing;
+        if (matches.length == 1) {
+          existing = matches.single;
+        } else {
+          existing = await showDialog<WatchEntry>(
+            context: context,
+            builder: (dialogContext) => AlertDialog(
+              title: const Text('选择已有记录'),
+              content: SizedBox(
+                width: 420,
+                child: ListView(
+                  shrinkWrap: true,
+                  children: [
+                    for (final entry in matches)
+                      ListTile(
+                        title: Text(entry.title),
+                        subtitle: Text(
+                          '${_statusName(entry.status)} · ${_date(entry.firstWatchDate, entry.firstWatchPrecision)}',
+                        ),
+                        onTap: () => Navigator.pop(dialogContext, entry),
+                      ),
+                  ],
+                ),
+              ),
+              actions: [
+                TextButton(
+                  onPressed: () => Navigator.pop(dialogContext),
+                  child: const Text('取消'),
+                ),
+              ],
+            ),
+          );
+        }
+        if (existing != null && mounted) await _edit(existing);
       } else {
         await _edit(
           WatchEntry(
@@ -2428,7 +2492,7 @@ class _HomePageState extends State<HomePage> {
           (session) => session.startDate != null || session.endDate != null,
         )
         .length;
-    const borderColor = Color(0xFF5598E5);
+    final borderColor = Theme.of(context).colorScheme.primary;
     return Stack(
       clipBehavior: Clip.none,
       children: [
@@ -2479,9 +2543,9 @@ class _HomePageState extends State<HomePage> {
                               ),
                             ),
                             if (item.favorite)
-                              const Icon(
+                              Icon(
                                 Icons.favorite,
-                                color: Color(0xFFE57373),
+                                color: Theme.of(context).colorScheme.error,
                                 size: 19,
                               ),
                             if (!selecting)
@@ -2531,7 +2595,9 @@ class _HomePageState extends State<HomePage> {
                             maxLines: 1,
                             overflow: TextOverflow.ellipsis,
                             style: TextStyle(
-                              color: Colors.blueGrey.shade600,
+                              color: Theme.of(context)
+                                  .colorScheme
+                                  .onSurfaceVariant,
                               fontSize: 12,
                             ),
                           ),
@@ -2552,7 +2618,9 @@ class _HomePageState extends State<HomePage> {
                                   : item.dropPrecision,
                             ),
                             style: TextStyle(
-                              color: Colors.blueGrey.shade600,
+                              color: Theme.of(context)
+                                  .colorScheme
+                                  .onSurfaceVariant,
                               fontSize: 12,
                             ),
                           ),
@@ -2560,7 +2628,9 @@ class _HomePageState extends State<HomePage> {
                           Text(
                             '我的评分  ${item.rating!.toStringAsFixed(1)} / 10',
                             style: TextStyle(
-                              color: Colors.blueGrey.shade600,
+                              color: Theme.of(context)
+                                  .colorScheme
+                                  .onSurfaceVariant,
                               fontSize: 12,
                             ),
                           ),
@@ -2582,7 +2652,7 @@ class _HomePageState extends State<HomePage> {
                   Theme.of(context).cardTheme.color ??
                   Theme.of(context).cardColor,
               child: Text(
-                '${rewatchCount + 1}刷',
+                '${rewatchCount + 1}',
                 style: TextStyle(
                   color: borderColor,
                   fontSize: 11,
@@ -3781,6 +3851,12 @@ class _EntryEditorState extends State<EntryEditor> {
           (session) => session.startDate != null || session.endDate != null,
         )
         .toList();
+    if (sessions.length > 99) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(content: Text('最多记录 100 刷')),
+      );
+      return;
+    }
     for (var i = 0; i < sessions.length; i++) {
       final session = sessions[i];
       if (session.startDate == null ||
@@ -4004,9 +4080,11 @@ class _EntryEditorState extends State<EntryEditor> {
                         child: Text('多刷日期', style: TextStyle(fontSize: 16)),
                       ),
                       TextButton.icon(
-                        onPressed: () => setState(
-                          () => rewatches.add(const RewatchSession()),
-                        ),
+                        onPressed: rewatches.length >= 99
+                            ? null
+                            : () => setState(
+                                () => rewatches.add(const RewatchSession()),
+                              ),
                         icon: const Icon(Icons.add),
                         label: const Text('添加'),
                       ),
