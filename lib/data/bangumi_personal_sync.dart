@@ -59,7 +59,7 @@ class BangumiPersonalClient {
     req.headers.set(HttpHeaders.authorizationHeader, 'Bearer $token');
     req.headers.set(
       HttpHeaders.userAgentHeader,
-      'MRecorder/1.4.2 (https://github.com/M0ries/MRecorder)',
+      'MRecorder/1.4.3 (https://github.com/M0ries/MRecorder)',
     );
     req.headers.set(HttpHeaders.acceptHeader, 'application/json');
     if (body != null) {

@@ -65,7 +65,7 @@ class BangumiClient {
       final request = await http.openUrl(method, apiBase.resolve(path));
       request.headers.set(
         HttpHeaders.userAgentHeader,
-        'MRecorder/1.4.2 (https://github.com/M0ries/MRecorder)',
+        'MRecorder/1.4.3 (https://github.com/M0ries/MRecorder)',
       );
       request.headers.set(HttpHeaders.acceptHeader, 'application/json');
       if (token.isNotEmpty && path.startsWith('/v0/')) {

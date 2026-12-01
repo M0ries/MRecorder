@@ -8,6 +8,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:package_info_plus/package_info_plus.dart';
 import 'package:path_provider/path_provider.dart';
+import 'package:share_plus/share_plus.dart';
 import 'package:url_launcher/url_launcher.dart';
 
 import 'data/bangumi.dart';
@@ -1353,6 +1354,31 @@ class _HomePageState extends State<HomePage> {
         final directory = await getApplicationDocumentsDirectory();
         final destination = '${directory.path}${Platform.pathSeparator}$name';
         await File(destination).writeAsString(contents, flush: true);
+        if (!mounted) return false;
+        final box = context.findRenderObject() as RenderBox?;
+        final center = box == null
+            ? MediaQuery.sizeOf(context).center(Offset.zero)
+            : box.localToGlobal(box.size.center(Offset.zero));
+        final result = await SharePlus.instance.share(
+          ShareParams(
+            files: [XFile(destination, mimeType: 'application/json')],
+            fileNameOverrides: [name],
+            sharePositionOrigin: Rect.fromCenter(
+              center: center,
+              width: 1,
+              height: 1,
+            ),
+          ),
+        );
+        if (result.status == ShareResultStatus.dismissed) return false;
+        if (result.status == ShareResultStatus.unavailable) {
+          if (mounted) {
+            ScaffoldMessenger.of(context).showSnackBar(
+              const SnackBar(content: Text('无法确认备份是否保存，请在“文件”中检查')),
+            );
+          }
+          return false;
+        }
       } else {
         final location = await getSaveLocation(
           suggestedName: name,
@@ -1370,7 +1396,7 @@ class _HomePageState extends State<HomePage> {
           SnackBar(
             content: Text(
               Platform.isIOS
-                  ? '已导出 ${records.length} 条记录，可在“文件”应用中找到'
+                  ? '已分享 ${records.length} 条记录；选择“存储到文件”后可在“文件”中查看'
                   : '已导出 ${records.length} 条记录',
             ),
           ),

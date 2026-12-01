@@ -1,13 +1,13 @@
 [Setup]
 AppId=app.memorytaker.MT
 AppName=MRecorder
-AppVersion=1.4.2
+AppVersion=1.4.3
 AppPublisher=MRecorder contributors
 DefaultDirName={localappdata}\Programs\MT
 DefaultGroupName=MRecorder
 PrivilegesRequired=lowest
 OutputDir=..\..\build\installer
-OutputBaseFilename=MR_windows_1.4.2
+OutputBaseFilename=MR_windows_1.4.3
 SetupIconFile=..\..\windows\runner\resources\app_icon.ico
 UninstallDisplayIcon={app}\MRecorder.exe
 Compression=lzma2
