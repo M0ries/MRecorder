@@ -88,6 +88,29 @@ void main() {
     expect(merged['new']?.finishDate, isNull);
   });
 
+  test('concurrent devices choose the same surviving record ID', () {
+    WatchEntry record(String id, int day) => WatchEntry(
+      id: id,
+      bangumiId: 123,
+      title: '作品',
+      kind: WatchKind.anime,
+      status: WatchStatus.completed,
+      updatedAt: DateTime.utc(2026, 12, day),
+    );
+    final first = reconcileRecordIdentities([
+      record('m123', 2),
+      record('b123', 1),
+    ]);
+    final second = reconcileRecordIdentities([
+      record('m123', 1),
+      record('b123', 2),
+    ]);
+    expect(first['m123']?.deleted, false);
+    expect(first['b123']?.deleted, true);
+    expect(second['m123']?.deleted, false);
+    expect(second['b123']?.deleted, true);
+  });
+
   test('WebDAV sync retires duplicate IDs on both device and server', () async {
     SharedPreferences.setMockInitialValues({});
     final directory = await Directory.systemTemp.createTemp('mr-identity-');

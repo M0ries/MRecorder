@@ -28,6 +28,14 @@ Map<String, WatchEntry> reconcileRecordIdentities(
   }
   var clock = (now ?? DateTime.now()).toUtc();
   for (final group in groups.values.where((group) => group.length > 1)) {
+    // The surviving ID must be independent of edit time. Otherwise two devices
+    // can choose opposite survivors and upload tombstones for both IDs.
+    final survivorId = group.map((entry) => entry.id).reduce((a, b) {
+      final aRank = a.startsWith('m') ? 0 : 1;
+      final bRank = b.startsWith('m') ? 0 : 1;
+      if (aRank != bRank) return aRank < bRank ? a : b;
+      return a.compareTo(b) <= 0 ? a : b;
+    });
     group.sort((a, b) {
       final time = b.updatedAt.compareTo(a.updatedAt);
       return time != 0 ? time : a.id.compareTo(b.id);
@@ -40,9 +48,14 @@ Map<String, WatchEntry> reconcileRecordIdentities(
       if (entry.updatedAt.isAfter(clock)) clock = entry.updatedAt;
     }
     clock = clock.add(const Duration(microseconds: 1));
-    byId[primary.id] = primary.copyWith(updatedAt: clock);
-    for (final secondary in group.skip(1)) {
-      byId[secondary.id] = secondary.copyWith(deleted: true, updatedAt: clock);
+    final survivor = WatchEntry.fromJson({
+      ...primary.toJson(),
+      'id': survivorId,
+      'updatedAt': clock.toIso8601String(),
+    });
+    byId[survivorId] = survivor;
+    for (final entry in group.where((entry) => entry.id != survivorId)) {
+      byId[entry.id] = entry.copyWith(deleted: true, updatedAt: clock);
     }
   }
   return byId;
