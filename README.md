@@ -8,9 +8,9 @@
 
 | 设备 | 文件 | 安装方式 |
 | --- | --- | --- |
-| macOS | `MR_macos_1.4.3.dmg` | 打开后将 MRecorder 拖入“应用程序” |
-| Windows | `MR_windows_1.4.3.exe` | 运行安装程序 |
-| iPhone / iPad | `MR_ios_unsigned_1.4.3.ipa` | 未签名包，需自行签名后安装 |
+| macOS | `MR_macos_1.4.4.dmg` | 打开后将 MRecorder 拖入“应用程序” |
+| Windows | `MR_windows_1.4.4.exe` | 运行安装程序 |
+| iPhone / iPad | `MR_ios_unsigned_1.4.4.ipa` | 未签名包，需自行签名后安装 |
 
 macOS 安装包未公证，首次打开可能需要在系统设置中确认。iOS/iPadOS 包不能直接安装到普通设备。
 
@@ -21,7 +21,7 @@ macOS 安装包未公证，首次打开可能需要在系统设置中确认。iO
 3. 要在多台设备使用，在“设置 → MRecorder 多端同步”填写同一个 WebDAV 地址、用户名和密码，再点“立即同步”。不需要同步时，记录只保存在本机。
 4. 在“设置 → 外部导入”可以导入或导出 JSON 记录。普通导入会保留较新的现有记录；“用文件替换全部”会以所选文件为唯一清单，操作前请先导出备份。
 
-如果你正在使用 Kazumi，可以在设置中填写 Kazumi 的 WebDAV 位置或导入其新版历史文件。这个功能只读取 Kazumi 的记录；不使用 Kazumi 也能完整使用 MRecorder。
+如果你正在使用 Kazumi，可以在“设置 → 外部导入”手动导入其新版历史文件。Kazumi WebDAV 自动导入已暂时移除，避免重复记录。
 
 ## 记录与统计
 
@@ -49,7 +49,7 @@ macOS 安装包未公证，首次打开可能需要在系统设置中确认。iO
 
 ## 数据与兼容性
 
-- 记录在本机保存为 JSON；开启同步后，MRecorder 会把记录存入 WebDAV 的 `MT/records/`，以兼容旧版 MT。删除和修改也会同步到其他设备。
+- 记录在本机保存为 JSON；开启同步后，MRecorder 会把记录存入 WebDAV 的 `MT/records/`，以兼容旧版 MT。同一 Bangumi 作品即使被旧设备保存成不同内部记录，也会合并为一部，并同步删除标记。所有设备应更新至当前版本。
 - WebDAV 密码保存在本机系统安全存储中，不会写入记录文件；建议使用 HTTPS。
 - Bangumi 资料用于封面、简介和总集数。你手动写的观看日期、私人笔记与自定义总集数不会被资料刷新覆盖。
 - Kazumi 的新版 `snapshot.json` 和 `changes/*.jsonl` 历史文件可导入；旧版 `histories.tmp` 不支持。播放位置表示最近一次播放停在何处，不是累计观看时长。

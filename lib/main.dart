@@ -35,18 +35,12 @@ void main() async {
           store.getString('mt.autoSync') != 'false'
       ? await passwords.read('mt')
       : '';
-  final kazumiPassword =
-      store.getString('kazumi.url').isNotEmpty &&
-          store.getString('kazumi.autoSync') != 'false'
-      ? await passwords.read('kazumi')
-      : '';
   final currentVersion = (await PackageInfo.fromPlatform()).version;
   runApp(
     MemoryTaker(
       store: store,
       passwords: passwords,
       mtPassword: mtPassword,
-      kazumiPassword: kazumiPassword,
       currentVersion: currentVersion,
     ),
   );
@@ -85,13 +79,11 @@ class MemoryTaker extends StatelessWidget {
     required this.store,
     required this.passwords,
     required this.mtPassword,
-    required this.kazumiPassword,
     required this.currentVersion,
   });
   final JournalStore store;
   final DavPasswordStore passwords;
   final String mtPassword;
-  final String kazumiPassword;
   final String currentVersion;
 
   @override
@@ -169,7 +161,6 @@ class MemoryTaker extends StatelessWidget {
             store: store,
             passwords: passwords,
             initialMtPassword: mtPassword,
-            initialKazumiPassword: kazumiPassword,
             currentVersion: currentVersion,
           ),
         ),
@@ -441,13 +432,11 @@ class HomePage extends StatefulWidget {
     required this.store,
     required this.passwords,
     required this.initialMtPassword,
-    required this.initialKazumiPassword,
     required this.currentVersion,
   });
   final JournalStore store;
   final DavPasswordStore passwords;
   final String initialMtPassword;
-  final String initialKazumiPassword;
   final String currentVersion;
   @override
   State<HomePage> createState() => _HomePageState();
@@ -465,7 +454,6 @@ class _HomePageState extends State<HomePage> {
   LibrarySort sort = LibrarySort.updated;
   bool sortDescending = true;
   late String mtPassword;
-  late String kazumiPassword;
   UpdateRelease? availableUpdate;
   bool checkingUpdate = false;
   bool refreshingBangumi = false;
@@ -489,7 +477,6 @@ class _HomePageState extends State<HomePage> {
   void initState() {
     super.initState();
     mtPassword = widget.initialMtPassword;
-    kazumiPassword = widget.initialKazumiPassword;
     final defaultView = widget.store.getString('library.defaultView');
     seriesOnly = defaultView == 'series';
     if (defaultView.startsWith('status:')) {
@@ -773,11 +760,7 @@ class _HomePageState extends State<HomePage> {
 
   void _updatePassword(String account, String value) {
     setState(() {
-      if (account == 'mt') {
-        mtPassword = value;
-      } else {
-        kazumiPassword = value;
-      }
+      mtPassword = value;
     });
     _saveSecret(account, () => widget.passwords.write(account, value));
   }
@@ -932,16 +915,12 @@ class _HomePageState extends State<HomePage> {
   }
 
   Future<DavCredentials> _credentialsFor(String prefix) async {
-    var password = prefix == 'mt' ? mtPassword : kazumiPassword;
+    var password = mtPassword;
     if (password.isEmpty) {
       password = await widget.passwords.read(prefix);
       if (mounted) {
         setState(() {
-          if (prefix == 'mt') {
-            mtPassword = password;
-          } else {
-            kazumiPassword = password;
-          }
+          mtPassword = password;
         });
       }
     }
@@ -970,26 +949,6 @@ class _HomePageState extends State<HomePage> {
   }
 
   Future<void> _syncOnce() async {
-    if (widget.store.getString('kazumi.url').isNotEmpty &&
-        widget.store.getString('kazumi.autoSync') != 'false') {
-      await _run(
-        () async => const KazumiImportService().import(
-          widget.store,
-          await _credentialsFor('kazumi'),
-          onProgress: (phase, done, total) {
-            if (mounted) {
-              setState(
-                () => _syncStatus['kazumi'] = total > 0
-                    ? '$phase $done/$total'
-                    : phase,
-              );
-            }
-          },
-        ),
-        quiet: true,
-        syncKey: 'kazumi',
-      );
-    }
     if (busy) {
       _autoSyncPending = true;
       return;
@@ -1447,7 +1406,7 @@ class _HomePageState extends State<HomePage> {
           builder: (context) => AlertDialog(
             title: const Text('用文件替换全部记录？'),
             content: const Text(
-              '文件里的记录将成为新的完整清单，其他记录会删除。若已启用 MRecorder 同步，替换前会先读取云端记录；同步失败时不会替换。请先导出当前记录作为备份。若只保留此清单，请关闭 Kazumi 自动导入。',
+              '文件里的记录将成为新的完整清单，其他记录会删除。若已启用 MRecorder 同步，替换前会先读取云端记录；同步失败时不会替换。请先导出当前记录作为备份。',
             ),
             actions: [
               TextButton(
@@ -3249,29 +3208,6 @@ class _HomePageState extends State<HomePage> {
             ),
           ),
           const SizedBox(height: 16),
-          _davPanel(
-            '从 Kazumi 导入',
-            'kazumi',
-            kazumiPassword,
-            (v) => _updatePassword('kazumi', v),
-            () => _run(
-              () async => const KazumiImportService().import(
-                widget.store,
-                await _credentialsFor('kazumi'),
-                onProgress: (phase, done, total) {
-                  if (mounted) {
-                    setState(
-                      () => _syncStatus['kazumi'] = total > 0
-                          ? '$phase $done/$total'
-                          : phase,
-                    );
-                  }
-                },
-              ),
-              syncKey: 'kazumi',
-            ),
-          ),
-          const SizedBox(height: 16),
         ],
       ),
     ),
@@ -3367,7 +3303,7 @@ class _HomePageState extends State<HomePage> {
             const SizedBox(height: 12),
             SwitchListTile.adaptive(
               contentPadding: EdgeInsets.zero,
-              title: Text(prefix == 'mt' ? '自动同步 MRecorder' : '自动导入 Kazumi'),
+              title: const Text('自动同步 MRecorder'),
               subtitle: const Text('关闭后仍可使用下方按钮手动操作'),
               value: widget.store.getString('$prefix.autoSync') != 'false',
               onChanged: (value) =>
@@ -3404,8 +3340,8 @@ class _HomePageState extends State<HomePage> {
               alignment: Alignment.centerRight,
               child: FilledButton.icon(
                 onPressed: busy ? null : onAction,
-                icon: Icon(prefix == 'mt' ? Icons.sync : Icons.download),
-                label: Text(prefix == 'mt' ? '立即同步' : '立即导入'),
+                icon: const Icon(Icons.sync),
+                label: const Text('立即同步'),
               ),
             ),
             if (_syncStatus[prefix] case final status?) ...[

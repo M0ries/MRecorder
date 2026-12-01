@@ -45,7 +45,7 @@ jobs:
       - uses: actions/upload-artifact@v4
         with:
           name: MR-Windows-Installer
-          path: build/installer/MR_windows_1.4.3.exe
+          path: build/installer/MR_windows_1.4.4.exe
 
   apple:
     runs-on: macos-15-intel
@@ -59,17 +59,17 @@ jobs:
       - run: flutter pub get
       - run: flutter build macos --release
       - run: mkdir -p build/dmg && cp -R build/macos/Build/Products/Release/MRecorder.app build/dmg/ && ln -s /Applications build/dmg/Applications
-      - run: hdiutil create -volname MRecorder -srcfolder build/dmg -ov -format UDZO MR_macos_1.4.3.dmg
+      - run: hdiutil create -volname MRecorder -srcfolder build/dmg -ov -format UDZO MR_macos_1.4.4.dmg
       - uses: actions/upload-artifact@v4
         with:
           name: MR-macOS-DMG
-          path: MR_macos_1.4.3.dmg
+          path: MR_macos_1.4.4.dmg
       - run: flutter build ios --release --no-codesign
-      - run: mkdir -p Payload && cp -R build/ios/iphoneos/Runner.app Payload/ && zip -qr MR_ios_unsigned_1.4.3.ipa Payload
+      - run: mkdir -p Payload && cp -R build/ios/iphoneos/Runner.app Payload/ && zip -qr MR_ios_unsigned_1.4.4.ipa Payload
       - uses: actions/upload-artifact@v4
         with:
           name: MR-iOS-Unsigned-IPA
-          path: MR_ios_unsigned_1.4.3.ipa
+          path: MR_ios_unsigned_1.4.4.ipa
 
   release:
     if: github.event_name == 'release'
@@ -95,4 +95,4 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
           RELEASE_TAG: ${{ github.event.release.tag_name }}
-        run: gh release upload "$RELEASE_TAG" dist/MR_windows_1.4.3.exe dist/MR_macos_1.4.3.dmg dist/MR_ios_unsigned_1.4.3.ipa --clobber
+        run: gh release upload "$RELEASE_TAG" dist/MR_windows_1.4.4.exe dist/MR_macos_1.4.4.dmg dist/MR_ios_unsigned_1.4.4.ipa --clobber

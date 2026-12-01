@@ -64,7 +64,6 @@ void main() {
         store: store,
         passwords: DavPasswordStore(),
         mtPassword: '',
-        kazumiPassword: '',
         currentVersion: '1.4.1',
       ),
     );
@@ -128,7 +127,6 @@ void main() {
           store: store,
           passwords: DavPasswordStore(),
           mtPassword: '',
-          kazumiPassword: '',
           currentVersion: '1.3.7',
         ),
       );
@@ -225,13 +223,11 @@ void main() {
       ['manual'],
     );
     final linked = work('linked', '自定义标题', bangumiId: 42);
+    expect(matchingBangumiEntries([manual, linked], subject).map((e) => e.id), [
+      'linked',
+    ]);
     expect(
-      matchingBangumiEntries([manual, linked], subject).map((e) => e.id),
-      ['linked'],
-    );
-    expect(
-      matchingBangumiEntries([manual, work('copy', '孤独摇滚！')], subject)
-          .length,
+      matchingBangumiEntries([manual, work('copy', '孤独摇滚！')], subject).length,
       2,
     );
   });
@@ -398,7 +394,6 @@ void main() {
         store: store,
         passwords: DavPasswordStore(),
         mtPassword: '',
-        kazumiPassword: '',
         currentVersion: '1.3.4',
       ),
     );

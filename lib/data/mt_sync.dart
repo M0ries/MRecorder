@@ -6,6 +6,7 @@ import 'package:path_provider/path_provider.dart';
 
 import '../model/watch_entry.dart';
 import 'journal_store.dart';
+import 'record_identity.dart';
 import 'webdav.dart';
 
 class MtSyncResult {
@@ -106,22 +107,18 @@ class MtSyncService {
         onProgress?.call('检查云端记录', scanned, resources.length);
       }
       final local = {for (final item in store.allEntries) item.id: item};
+      final desired = reconcileRecordIdentities([
+        ...local.values,
+        ...remote.values,
+      ]);
       final incoming = <WatchEntry>[];
       final outgoing = <WatchEntry>[];
-      for (final id in {...local.keys, ...remote.keys}) {
+      for (final id in desired.keys) {
         final mine = local[id];
         final theirs = remote[id];
-        if (mine == null && theirs != null) {
-          incoming.add(theirs);
-        } else if (theirs == null && mine != null) {
-          outgoing.add(mine);
-        } else if (mine != null && theirs != null) {
-          if (theirs.updatedAt.isAfter(mine.updatedAt)) {
-            incoming.add(theirs);
-          } else if (mine.updatedAt.isAfter(theirs.updatedAt)) {
-            outgoing.add(mine);
-          }
-        }
+        final record = desired[id]!;
+        if (!sameRecord(mine, record)) incoming.add(record);
+        if (!sameRecord(theirs, record)) outgoing.add(record);
       }
       // Finish every read before writing, so a failed read cannot overwrite cloud data.
       if (incoming.isNotEmpty) await store.putAll(incoming);

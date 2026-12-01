@@ -51,7 +51,6 @@ void main() {
         store: store,
         passwords: DavPasswordStore(),
         mtPassword: '',
-        kazumiPassword: '',
         currentVersion: '1.0.3',
       ),
     );

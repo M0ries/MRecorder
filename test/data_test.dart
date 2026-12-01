@@ -8,11 +8,168 @@ import 'package:memory_taker/data/bangumi_metadata_sync.dart';
 import 'package:memory_taker/data/external_import.dart';
 import 'package:memory_taker/data/kazumi_import.dart';
 import 'package:memory_taker/data/mt_sync.dart';
+import 'package:memory_taker/data/record_identity.dart';
 import 'package:memory_taker/data/webdav.dart';
 import 'package:memory_taker/model/watch_entry.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
 void main() {
+  test('Bangumi identity keeps one work and its missing series and dates', () {
+    final original = WatchEntry(
+      id: 'b42',
+      bangumiId: 42,
+      title: '作品',
+      kind: WatchKind.anime,
+      status: WatchStatus.completed,
+      firstWatchDate: DateTime(2025, 8, 1),
+      seriesId: 'series1',
+      seriesName: '系列',
+      episode: 7,
+      updatedAt: DateTime.utc(2026, 1, 1),
+    );
+    final corrected = WatchEntry(
+      id: 'm42',
+      bangumiId: 42,
+      title: '作品',
+      kind: WatchKind.anime,
+      status: WatchStatus.completed,
+      firstWatchDate: DateTime(2025, 8, 1),
+      episode: 12,
+      updatedAt: DateTime.utc(2026, 1, 2),
+    );
+    final unrelated = WatchEntry(
+      id: 'manual',
+      title: '作品',
+      kind: WatchKind.anime,
+      status: WatchStatus.planned,
+      updatedAt: DateTime.utc(2026, 1, 1),
+    );
+    final merged = reconcileRecordIdentities([
+      original,
+      corrected,
+      unrelated,
+    ], now: DateTime.utc(2026, 1, 3));
+    expect(merged['m42']?.episode, 12);
+    expect(merged['m42']?.seriesId, 'series1');
+    expect(merged['b42']?.deleted, true);
+    expect(merged['manual']?.deleted, false);
+    expect(
+      reconcileRecordIdentities(
+        merged.values,
+        now: DateTime.utc(2026, 1, 4),
+      ).values.where((item) => !item.deleted).length,
+      2,
+    );
+  });
+
+  test('a watching edit does not inherit an older completed progress', () {
+    final completed = WatchEntry(
+      id: 'old',
+      bangumiId: 123,
+      title: '作品',
+      kind: WatchKind.anime,
+      status: WatchStatus.completed,
+      episode: 12,
+      finishDate: DateTime(2026, 11, 29),
+      updatedAt: DateTime.utc(2026, 11, 29),
+    );
+    final watching = WatchEntry(
+      id: 'new',
+      bangumiId: 123,
+      title: '作品',
+      kind: WatchKind.anime,
+      status: WatchStatus.watching,
+      firstWatchDate: DateTime(2026, 11, 22),
+      updatedAt: DateTime.utc(2026, 12, 1),
+    );
+    final merged = reconcileRecordIdentities([completed, watching]);
+    expect(merged['new']?.status, WatchStatus.watching);
+    expect(merged['new']?.episode, isNull);
+    expect(merged['new']?.finishDate, isNull);
+  });
+
+  test('WebDAV sync retires duplicate IDs on both device and server', () async {
+    SharedPreferences.setMockInitialValues({});
+    final directory = await Directory.systemTemp.createTemp('mr-identity-');
+    final cache = await Directory.systemTemp.createTemp('mr-identity-cache-');
+    addTearDown(() async {
+      await directory.delete(recursive: true);
+      await cache.delete(recursive: true);
+    });
+    final store = await JournalStore.open(directory: directory);
+    final local = WatchEntry(
+      id: 'm123',
+      bangumiId: 123,
+      title: '同一作品',
+      kind: WatchKind.anime,
+      status: WatchStatus.completed,
+      firstWatchDate: DateTime(2026, 1, 1),
+      updatedAt: DateTime.utc(2026, 2, 2),
+    );
+    await store.put(local);
+    final old = WatchEntry(
+      id: 'b123',
+      bangumiId: 123,
+      title: '同一作品',
+      kind: WatchKind.anime,
+      status: WatchStatus.completed,
+      seriesId: 'series1',
+      seriesName: '系列',
+      updatedAt: DateTime.utc(2026, 2, 1),
+    );
+    final files = <String, String>{
+      'MT/records/b123.json': jsonEncode(old.toJson()),
+    };
+    final server = await HttpServer.bind(InternetAddress.loopbackIPv4, 0);
+    server.listen((request) async {
+      final path = request.uri.path.substring(1);
+      if (request.method == 'PROPFIND') {
+        request.response.statusCode = 207;
+        request.response.write('<d:multistatus xmlns:d="DAV:">');
+        for (final name in files.keys) {
+          request.response.write(
+            '<d:response><d:href>/$name</d:href></d:response>',
+          );
+        }
+        request.response.write('</d:multistatus>');
+      } else if (request.method == 'GET') {
+        request.response.statusCode = files.containsKey(path) ? 200 : 404;
+        request.response.write(files[path] ?? '');
+      } else if (request.method == 'PUT') {
+        files[path] = await utf8.decodeStream(request);
+        request.response.statusCode = 201;
+      } else {
+        request.response.statusCode = 405;
+      }
+      await request.response.close();
+    });
+    try {
+      final credentials = DavCredentials(
+        'http://127.0.0.1:${server.port}/',
+        'user',
+        'pass',
+      );
+      final first = await const MtSyncService().sync(
+        store,
+        credentials,
+        cacheDirectory: cache,
+      );
+      expect(first.uploaded, 2);
+      expect(store.entries.length, 1);
+      expect(store.byId('m123')?.seriesId, 'series1');
+      expect(store.byId('b123')?.deleted, true);
+      expect(jsonDecode(files['MT/records/b123.json']!)['deleted'], true);
+      final second = await const MtSyncService().sync(
+        store,
+        credentials,
+        cacheDirectory: cache,
+      );
+      expect(second.uploaded, 0);
+      expect(store.entries.length, 1);
+    } finally {
+      await server.close(force: true);
+    }
+  });
   test('simultaneous imports keep every record on disk', () async {
     SharedPreferences.setMockInitialValues({});
     final directory = await Directory.systemTemp.createTemp('mt-overlap-test-');
