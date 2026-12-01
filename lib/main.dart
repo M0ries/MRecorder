@@ -201,7 +201,7 @@ String _duration(int? ms) {
   return '${d.inHours.toString().padLeft(2, '0')}:${(d.inMinutes % 60).toString().padLeft(2, '0')}:${(d.inSeconds % 60).toString().padLeft(2, '0')}';
 }
 
-enum LibrarySort { updated, firstWatch, finish, lastWatch, title }
+enum LibrarySort { updated, firstWatch, finish, lastWatch, title, history }
 
 String _sortName(LibrarySort sort) => switch (sort) {
   LibrarySort.updated => '最近修改',
@@ -209,6 +209,7 @@ String _sortName(LibrarySort sort) => switch (sort) {
   LibrarySort.finish => '结束日期',
   LibrarySort.lastWatch => '最近观看',
   LibrarySort.title => '作品名称',
+  LibrarySort.history => '观看顺序',
 };
 
 DateTime? _recentWatchDate(WatchEntry entry) {
@@ -249,6 +250,12 @@ int _compareEntries(
         ? -result
         : result;
   }
+  if (sort == LibrarySort.history &&
+      a.historyOrder != null &&
+      b.historyOrder != null) {
+    final ordered = a.historyOrder!.compareTo(b.historyOrder!);
+    if (ordered != 0) return descending ? -ordered : ordered;
+  }
   DateTime? value(WatchEntry entry) => switch (sort) {
     LibrarySort.updated => entry.updatedAt,
     LibrarySort.firstWatch => entry.firstWatchDate,
@@ -256,9 +263,11 @@ int _compareEntries(
       entry.status == WatchStatus.dropped ? entry.dropDate : entry.finishDate,
     LibrarySort.lastWatch => _recentWatchDate(entry),
     LibrarySort.title => null,
+    LibrarySort.history => entry.firstWatchDate,
   };
   DatePrecision precisionOf(WatchEntry entry) => switch (sort) {
     LibrarySort.firstWatch => entry.firstWatchPrecision,
+    LibrarySort.history => entry.firstWatchPrecision,
     LibrarySort.finish =>
       entry.status == WatchStatus.dropped
           ? entry.dropPrecision
@@ -357,12 +366,15 @@ DateTime? _libraryItemDate(Object item, LibrarySort sort) {
       LibrarySort.finish => entry.finishDate ?? entry.dropDate,
       LibrarySort.lastWatch => _recentWatchDate(entry),
       LibrarySort.title => null,
+      LibrarySort.history => entry.firstWatchDate,
     };
     if (date != null) dates.add(date);
   }
   if (dates.isEmpty) return null;
   dates.sort();
-  return sort == LibrarySort.firstWatch ? dates.first : dates.last;
+  return sort == LibrarySort.firstWatch || sort == LibrarySort.history
+      ? dates.first
+      : dates.last;
 }
 
 int _compareLibraryItems(
@@ -373,6 +385,24 @@ int _compareLibraryItems(
 ) {
   if (a is WatchEntry && b is WatchEntry) {
     return _compareEntries(a, b, sort, descending);
+  }
+  if (sort == LibrarySort.history) {
+    int? order(Object item) {
+      final entries = item is WatchEntry ? [item] : item as List<WatchEntry>;
+      final values = entries
+          .map((entry) => entry.historyOrder)
+          .whereType<int>()
+          .toList();
+      if (values.isEmpty) return null;
+      values.sort();
+      return values.first;
+    }
+
+    final firstOrder = order(a), secondOrder = order(b);
+    if (firstOrder != null && secondOrder != null) {
+      final result = firstOrder.compareTo(secondOrder);
+      if (result != 0) return descending ? -result : result;
+    }
   }
   if (sort == LibrarySort.lastWatch) {
     bool watching(Object item) => item is WatchEntry
@@ -1439,12 +1469,26 @@ class _HomePageState extends State<HomePage> {
             await _credentialsFor('mt'),
           );
         }
-        return const ExternalImportService().importMtJson(
+        final imported = await const ExternalImportService().importMtJson(
           widget.store,
           raw,
           restoreDeleted: restoreDeleted,
           replaceAll: replaceAll,
         );
+        final data = jsonDecode(raw);
+        if (data is Map && data['preferredSort'] == 'history') {
+          await widget.store.setString('library.sort', 'history');
+          await widget.store.setString('library.descending', 'false');
+          await widget.store.setString('library.defaultSort', 'history');
+          await widget.store.setString('library.defaultDescending', 'false');
+          if (mounted) {
+            setState(() {
+              sort = LibrarySort.history;
+              sortDescending = false;
+            });
+          }
+        }
+        return imported;
       }, replaced: replaceAll);
     } catch (e) {
       if (mounted) {
@@ -2050,10 +2094,23 @@ class _HomePageState extends State<HomePage> {
                       icon: const Icon(Icons.sort),
                       initialValue: sort,
                       onSelected: (value) {
-                        setState(() => sort = value);
+                        setState(() {
+                          sort = value;
+                          if (value == LibrarySort.history) {
+                            sortDescending = false;
+                          }
+                        });
                         unawaited(
                           widget.store.setString('library.sort', value.name),
                         );
+                        if (value == LibrarySort.history) {
+                          unawaited(
+                            widget.store.setString(
+                              'library.descending',
+                              'false',
+                            ),
+                          );
+                        }
                       },
                       itemBuilder: (_) => [
                         for (final value in LibrarySort.values)

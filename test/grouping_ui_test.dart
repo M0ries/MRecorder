@@ -11,6 +11,70 @@ import 'package:memory_taker/model/watch_entry.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
 void main() {
+  testWidgets('viewing order keeps a dated work before year-only series', (
+    tester,
+  ) async {
+    tester.view.physicalSize = const Size(550, 1000);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+    SharedPreferences.setMockInitialValues({
+      'updates.autoCheck': 'false',
+      'bangumi.autoRefresh': 'false',
+      'library.defaultSort': 'history',
+      'library.defaultDescending': 'false',
+    });
+    FlutterSecureStorage.setMockInitialValues({});
+    final directory = await tester.runAsync(
+      () => Directory.systemTemp.createTemp('mr-history-test-'),
+    );
+    if (directory == null) throw StateError('No temp directory');
+    addTearDown(() => directory.delete(recursive: true));
+    final store = await tester.runAsync(
+      () => JournalStore.open(directory: directory),
+    );
+    if (store == null) throw StateError('No store');
+    await tester.runAsync(
+      () => store.putAll([
+        WatchEntry(
+          id: 'dated',
+          title: '缘之空',
+          kind: WatchKind.anime,
+          status: WatchStatus.completed,
+          historyOrder: 2,
+          firstWatchDate: DateTime.utc(2025, 6, 24),
+          updatedAt: DateTime.utc(2026),
+        ),
+        WatchEntry(
+          id: 'series-one',
+          title: '恶魔高校 第1季',
+          kind: WatchKind.anime,
+          status: WatchStatus.completed,
+          seriesId: 'high-school',
+          seriesName: '恶魔高校',
+          historyOrder: 4,
+          firstWatchDate: DateTime.utc(2025),
+          firstWatchPrecision: DatePrecision.year,
+          updatedAt: DateTime.utc(2026),
+        ),
+      ]),
+    );
+    await tester.pumpWidget(
+      MemoryTaker(
+        store: store,
+        passwords: DavPasswordStore(),
+        mtPassword: '',
+        kazumiPassword: '',
+        currentVersion: '1.4.1',
+      ),
+    );
+    await tester.pumpAndSettle();
+    expect(
+      tester.getTopLeft(find.text('缘之空')).dy,
+      lessThan(tester.getTopLeft(find.text('恶魔高校')).dy),
+    );
+  });
+
   testWidgets(
     'recent watch pins a series with a watching member even when reversed',
     (tester) async {

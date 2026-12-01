@@ -59,12 +59,16 @@ class BangumiPersonalClient {
     req.headers.set(HttpHeaders.authorizationHeader, 'Bearer $token');
     req.headers.set(
       HttpHeaders.userAgentHeader,
-      'MRecorder/1.4.1 (https://github.com/M0ries/MRecorder)',
+      'MRecorder/1.4.2 (https://github.com/M0ries/MRecorder)',
     );
     req.headers.set(HttpHeaders.acceptHeader, 'application/json');
     if (body != null) {
-      req.headers.contentType = ContentType.json;
-      req.write(jsonEncode(body));
+      // Send a fixed-length JSON body. Some gateways reject Dart's default
+      // chunked transfer framing for authenticated collection writes.
+      final bytes = utf8.encode(jsonEncode(body));
+      req.headers.set(HttpHeaders.contentTypeHeader, 'application/json');
+      req.contentLength = bytes.length;
+      req.add(bytes);
     }
     final response = await req.close().timeout(const Duration(seconds: 25));
     final content = await utf8
@@ -74,7 +78,10 @@ class BangumiPersonalClient {
       throw StateError('Bangumi 授权失败，请检查令牌和收藏权限');
     }
     if (response.statusCode < 200 || response.statusCode >= 300) {
-      throw BangumiRequestException(response.statusCode);
+      throw BangumiRequestException(
+        response.statusCode,
+        operation: '$method ${apiBase.resolve(path).path}',
+      );
     }
     return content.isEmpty ? null : jsonDecode(content);
   }
