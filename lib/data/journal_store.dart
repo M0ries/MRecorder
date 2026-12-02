@@ -6,12 +6,14 @@ import 'package:shared_preferences/shared_preferences.dart';
 import 'package:path_provider/path_provider.dart';
 
 import '../model/watch_entry.dart';
+import '../model/manual_order.dart';
 
 class JournalStore extends ChangeNotifier {
   JournalStore(this._prefs, this._file);
   final SharedPreferences _prefs;
   final File _file;
   final Map<String, WatchEntry> _entries = {};
+  final Map<String, ManualOrder> _manualOrders = {};
   Future<void> _pendingSave = Future<void>.value();
 
   static Future<JournalStore> open({Directory? directory}) async {
@@ -36,6 +38,7 @@ class JournalStore extends ChangeNotifier {
           );
           store._entries[entry.id] = entry;
         }
+        store._manualOrders.addAll(decodeManualOrders(data['manualOrders']));
       } catch (_) {
         final backup = File('${store._file.path}.bak');
         if (await backup.exists()) {
@@ -47,6 +50,7 @@ class JournalStore extends ChangeNotifier {
             );
             store._entries[entry.id] = entry;
           }
+          store._manualOrders.addAll(decodeManualOrders(data['manualOrders']));
           await store._file.writeAsString(recovered, flush: true);
         } else {
           rethrow;
@@ -61,6 +65,82 @@ class JournalStore extends ChangeNotifier {
         ..sort((a, b) => b.updatedAt.compareTo(a.updatedAt));
 
   List<WatchEntry> get allEntries => _entries.values.toList();
+  Map<String, ManualOrder> get manualOrders => Map.unmodifiable(_manualOrders);
+  ManualOrder? manualOrder(String mode) => _manualOrders[mode];
+
+  Future<void> putManualOrder(
+    String mode, {
+    required List<String> itemKeys,
+    required List<String> entryIds,
+  }) async {
+    final previous = _manualOrders[mode]?.updatedAt;
+    final now = DateTime.now().toUtc();
+    _manualOrders[mode] = ManualOrder(
+      itemKeys: List.of(itemKeys),
+      entryIds: List.of(entryIds),
+      updatedAt: previous != null && !now.isAfter(previous)
+          ? previous.add(const Duration(microseconds: 1))
+          : now,
+    );
+    await _save();
+  }
+
+  Future<void> mergeManualOrders(Map<String, ManualOrder> incoming) async {
+    var changed = false;
+    for (final item in incoming.entries) {
+      final old = _manualOrders[item.key];
+      if (old == null ||
+          item.value.updatedAt.isAfter(old.updatedAt) ||
+          (item.value.updatedAt.isAtSameMomentAs(old.updatedAt) &&
+              jsonEncode(item.value.toJson())
+                      .compareTo(jsonEncode(old.toJson())) >
+                  0)) {
+        _manualOrders[item.key] = item.value;
+        changed = true;
+      }
+    }
+    if (changed) await _save();
+  }
+
+  Future<void> clearManualOrders() async {
+    if (_manualOrders.isEmpty) return;
+    final now = DateTime.now().toUtc();
+    for (final mode in _manualOrders.keys.toList()) {
+      final previous = _manualOrders[mode]!.updatedAt;
+      _manualOrders[mode] = ManualOrder(
+        itemKeys: const [],
+        entryIds: const [],
+        updatedAt: now.isAfter(previous)
+            ? now
+            : previous.add(const Duration(microseconds: 1)),
+      );
+    }
+    await _save();
+  }
+
+  Future<void> replaceManualOrders(Map<String, ManualOrder> incoming) async {
+    final modes = {..._manualOrders.keys, ...incoming.keys};
+    if (modes.isEmpty) return;
+    var clock = DateTime.now().toUtc();
+    for (final mode in modes) {
+      final previous = _manualOrders[mode]?.updatedAt;
+      final imported = incoming[mode];
+      if (previous != null && !clock.isAfter(previous)) {
+        clock = previous.add(const Duration(microseconds: 1));
+      }
+      if (imported != null && !clock.isAfter(imported.updatedAt)) {
+        clock = imported.updatedAt.add(const Duration(microseconds: 1));
+      }
+      _manualOrders[mode] = ManualOrder(
+        itemKeys: imported?.itemKeys ?? const [],
+        entryIds: imported?.entryIds ?? const [],
+        updatedAt: clock,
+      );
+      clock = clock.add(const Duration(microseconds: 1));
+    }
+    await _save();
+  }
+
   WatchEntry? byId(String id) => _entries[id];
   WatchEntry? byBangumiId(int id, {bool includeDeleted = false}) {
     for (final item in _entries.values) {
@@ -100,7 +180,14 @@ class JournalStore extends ChangeNotifier {
 
   Future<void> _writeSnapshot() async {
     final temporary = File('${_file.path}.tmp');
-    await temporary.writeAsString(encodeEntries(_entries.values), flush: true);
+    await temporary.writeAsString(
+      jsonEncode({
+        'schemaVersion': 1,
+        'entries': _entries.values.map((entry) => entry.toJson()).toList(),
+        'manualOrders': encodeManualOrders(_manualOrders),
+      }),
+      flush: true,
+    );
     if (await _file.exists()) {
       final day = DateTime.now().toUtc().toIso8601String().substring(0, 10);
       final daily = File('${_file.path}.before-$day.bak');
@@ -108,9 +195,12 @@ class JournalStore extends ChangeNotifier {
         await _file.copy(daily.path);
         final backups = await _file.parent
             .list()
-            .where((item) => item is File &&
-                item.path.startsWith('${_file.path}.before-') &&
-                item.path.endsWith('.bak'))
+            .where(
+              (item) =>
+                  item is File &&
+                  item.path.startsWith('${_file.path}.before-') &&
+                  item.path.endsWith('.bak'),
+            )
             .cast<File>()
             .toList();
         backups.sort((a, b) => b.path.compareTo(a.path));

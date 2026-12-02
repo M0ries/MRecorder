@@ -4,6 +4,7 @@ import 'dart:io';
 
 import 'package:file_selector/file_selector.dart';
 import 'package:dynamic_color/dynamic_color.dart';
+import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:package_info_plus/package_info_plus.dart';
@@ -25,6 +26,7 @@ import 'data/update_service.dart';
 import 'data/webdav.dart';
 import 'features/statistics.dart';
 import 'model/watch_entry.dart';
+import 'model/manual_order.dart';
 
 void main() async {
   WidgetsFlutterBinding.ensureInitialized();
@@ -194,6 +196,79 @@ String _duration(int? ms) {
 }
 
 enum LibrarySort { updated, firstWatch, finish, lastWatch, title, history }
+
+bool _canArrange(LibrarySort sort) =>
+    sort != LibrarySort.updated && sort != LibrarySort.title;
+
+String _libraryKey(Object item) => item is WatchEntry
+    ? 'e:${item.id}'
+    : 's:${(item as List<WatchEntry>).first.seriesId}';
+
+SortPlacement _entryPlacement(WatchEntry entry, LibrarySort sort) {
+  DateTime? date;
+  var precision = DatePrecision.day;
+  if (sort == LibrarySort.firstWatch || sort == LibrarySort.history) {
+    date = entry.firstWatchDate;
+    precision = entry.firstWatchPrecision;
+  } else if (sort == LibrarySort.finish) {
+    date = entry.status == WatchStatus.dropped
+        ? entry.dropDate
+        : entry.finishDate;
+    precision = entry.status == WatchStatus.dropped
+        ? entry.dropPrecision
+        : entry.finishPrecision;
+  } else if (sort == LibrarySort.lastWatch) {
+    final recent = <({DateTime date, DatePrecision precision})>[
+      if (entry.lastWatchAt != null)
+        (date: entry.lastWatchAt!, precision: DatePrecision.day),
+      if (entry.firstWatchDate != null)
+        (date: entry.firstWatchDate!, precision: entry.firstWatchPrecision),
+      if (entry.finishDate != null)
+        (date: entry.finishDate!, precision: entry.finishPrecision),
+      if (entry.dropDate != null)
+        (date: entry.dropDate!, precision: entry.dropPrecision),
+      for (final session in entry.effectiveRewatchSessions)
+        if (session.endDate != null)
+          (date: session.endDate!, precision: session.endPrecision)
+        else if (session.startDate != null)
+          (date: session.startDate!, precision: session.startPrecision),
+    ]..sort((a, b) => a.date.compareTo(b.date));
+    if (recent.isNotEmpty) {
+      date = recent.last.date;
+      precision = recent.last.precision;
+    } else if (entry.status == WatchStatus.watching) {
+      date = entry.updatedAt;
+    }
+  }
+  return SortPlacement(
+    key: _libraryKey(entry),
+    date: date,
+    precision: precision,
+    watching: entry.status == WatchStatus.watching,
+  );
+}
+
+SortPlacement _itemPlacement(Object item, LibrarySort sort) {
+  if (item is WatchEntry) return _entryPlacement(item, sort);
+  final members = item as List<WatchEntry>;
+  final parts = members.map((entry) => _entryPlacement(entry, sort)).toList();
+  final dated = parts.where((part) => part.date != null).toList()
+    ..sort((a, b) => a.date!.compareTo(b.date!));
+  final chosen = dated.isEmpty
+      ? null
+      : sort == LibrarySort.firstWatch || sort == LibrarySort.history
+      ? dated.first
+      : dated.last;
+  return SortPlacement(
+    key: _libraryKey(item),
+    date: chosen?.date,
+    precision: chosen?.precision ?? DatePrecision.day,
+    watching: parts.any((part) => part.watching),
+    locked: parts.any(
+      (part) => part.date != null && part.precision == DatePrecision.day,
+    ),
+  );
+}
 
 String _sortName(LibrarySort sort) => switch (sort) {
   LibrarySort.updated => '最近修改',
@@ -448,11 +523,24 @@ class _HomePageState extends State<HomePage> {
   String? openSeriesId;
   WatchStatus? filter;
   String query = '';
+  final TextEditingController librarySearchController = TextEditingController();
+  final FocusNode librarySearchFocus = FocusNode();
+  final ScrollController libraryScrollController = ScrollController();
+  final GlobalKey libraryGridKey = GlobalKey();
+  Timer? manualOrderSyncTimer;
+  Timer? dragScrollTimer;
+  Offset? dragPointer;
+  int dragEdgeDirection = 0;
+  int dragEdgeTicks = 0;
+  List<String> librarySearchHistory = [];
+  bool librarySearchFocused = false;
   bool selecting = false;
   final Set<String> selectedIds = {};
   final Set<String> selectedSeriesIds = {};
   LibrarySort sort = LibrarySort.updated;
   bool sortDescending = true;
+  String get manualOrderKey =>
+      '${sort.name}:${sortDescending ? 'desc' : 'asc'}';
   late String mtPassword;
   UpdateRelease? availableUpdate;
   bool checkingUpdate = false;
@@ -476,6 +564,8 @@ class _HomePageState extends State<HomePage> {
   @override
   void initState() {
     super.initState();
+    librarySearchFocus.addListener(_onLibrarySearchFocus);
+    unawaited(_loadLibrarySearchHistory());
     mtPassword = widget.initialMtPassword;
     final defaultView = widget.store.getString('library.defaultView');
     seriesOnly = defaultView == 'series';
@@ -524,6 +614,14 @@ class _HomePageState extends State<HomePage> {
   @override
   void dispose() {
     timer?.cancel();
+    manualOrderSyncTimer?.cancel();
+    dragScrollTimer?.cancel();
+    libraryScrollController.dispose();
+    if (query.trim().isNotEmpty) {
+      unawaited(ContentCache.instance.addSearchHistory('library', query));
+    }
+    librarySearchController.dispose();
+    librarySearchFocus.dispose();
     bangumiTokenController.dispose();
     widget.store.removeListener(_refresh);
     super.dispose();
@@ -531,6 +629,37 @@ class _HomePageState extends State<HomePage> {
 
   void _refresh() {
     if (mounted) setState(() {});
+  }
+
+  Future<void> _loadLibrarySearchHistory() async {
+    try {
+      final history = await ContentCache.instance.searchHistory('library');
+      if (mounted) setState(() => librarySearchHistory = history);
+    } catch (_) {
+      // Search history is optional; the record library still works without it.
+    }
+  }
+
+  Future<void> _rememberLibrarySearch(String value) async {
+    if (value.trim().isEmpty) return;
+    try {
+      final history = await ContentCache.instance.addSearchHistory(
+        'library',
+        value,
+      );
+      if (mounted) setState(() => librarySearchHistory = history);
+    } catch (_) {
+      // A cache write failure must not interrupt editing records.
+    }
+  }
+
+  void _onLibrarySearchFocus() {
+    if (!librarySearchFocus.hasFocus && query.trim().isNotEmpty) {
+      unawaited(_rememberLibrarySearch(query));
+    }
+    if (mounted) {
+      setState(() => librarySearchFocused = librarySearchFocus.hasFocus);
+    }
   }
 
   Future<void> _startupSync() async {
@@ -1029,6 +1158,10 @@ class _HomePageState extends State<HomePage> {
         builder: (_) => EntryEditor(
           entry: entry,
           bangumiToken: bangumiTokenController.text.trim(),
+          seriesOptions: {
+            for (final item in widget.store.entries)
+              if (item.seriesId.isNotEmpty) item.seriesId: item.seriesName,
+          },
         ),
       ),
     );
@@ -1308,7 +1441,13 @@ class _HomePageState extends State<HomePage> {
     final name =
         'MRecorder-$label-${today.year}-${today.month.toString().padLeft(2, '0')}-${today.day.toString().padLeft(2, '0')}-${records.length}.json';
     try {
-      final contents = encodeEntries(records);
+      final contents = selection == null
+          ? jsonEncode({
+              'schemaVersion': 1,
+              'entries': records.map((entry) => entry.toJson()).toList(),
+              'manualOrders': encodeManualOrders(widget.store.manualOrders),
+            })
+          : encodeEntries(records);
       if (Platform.isIOS) {
         final directory = await getApplicationDocumentsDirectory();
         final destination = '${directory.path}${Platform.pathSeparator}$name';
@@ -1377,9 +1516,9 @@ class _HomePageState extends State<HomePage> {
       imageCache.clear();
       imageCache.clearLiveImages();
       if (mounted) {
-        setState(() {});
+        setState(() => librarySearchHistory = []);
         ScaffoldMessenger.of(context).showSnackBar(
-          const SnackBar(content: Text('已清除封面与 Bangumi 内容缓存，追番记录仍保留')),
+          const SnackBar(content: Text('已清除封面、Bangumi 内容与搜索历史，追番记录仍保留')),
         );
       }
     } catch (error) {
@@ -1666,79 +1805,87 @@ class _HomePageState extends State<HomePage> {
       ),
       _ => _settings(),
     };
-    return Scaffold(
-      appBar: AppBar(
-        title: const Text(
-          'MRecorder',
-          style: TextStyle(fontWeight: FontWeight.w700),
-        ),
-        actions: [
-          if (busy)
-            const Padding(
-              padding: EdgeInsets.only(right: 20),
-              child: SizedBox(
-                width: 20,
-                height: 20,
-                child: CircularProgressIndicator(strokeWidth: 2),
+    return Listener(
+      behavior: HitTestBehavior.translucent,
+      onPointerMove: (event) {
+        if (dragScrollTimer != null) _scrollWhileDragging(event.position);
+      },
+      onPointerUp: (_) => _stopDragScroll(),
+      onPointerCancel: (_) => _stopDragScroll(),
+      child: Scaffold(
+        appBar: AppBar(
+          title: const Text(
+            'MRecorder',
+            style: TextStyle(fontWeight: FontWeight.w700),
+          ),
+          actions: [
+            if (busy)
+              const Padding(
+                padding: EdgeInsets.only(right: 20),
+                child: SizedBox(
+                  width: 20,
+                  height: 20,
+                  child: CircularProgressIndicator(strokeWidth: 2),
+                ),
               ),
-            ),
-        ],
+          ],
+        ),
+        body: Row(
+          children: [
+            if (wide)
+              NavigationRail(
+                selectedIndex: page,
+                onDestinationSelected: _selectPage,
+                labelType: NavigationRailLabelType.all,
+                destinations: const [
+                  NavigationRailDestination(
+                    icon: Icon(Icons.collections_bookmark_outlined),
+                    selectedIcon: Icon(Icons.collections_bookmark),
+                    label: Text('记录'),
+                  ),
+                  NavigationRailDestination(
+                    icon: Icon(Icons.bar_chart_outlined),
+                    selectedIcon: Icon(Icons.bar_chart),
+                    label: Text('统计'),
+                  ),
+                  NavigationRailDestination(
+                    icon: Icon(Icons.settings_outlined),
+                    selectedIcon: Icon(Icons.settings),
+                    label: Text('设置'),
+                  ),
+                ],
+              ),
+            Expanded(child: body),
+          ],
+        ),
+        bottomNavigationBar: wide
+            ? null
+            : NavigationBar(
+                selectedIndex: page,
+                onDestinationSelected: _selectPage,
+                destinations: const [
+                  NavigationDestination(
+                    icon: Icon(Icons.collections_bookmark_outlined),
+                    label: '记录',
+                  ),
+                  NavigationDestination(
+                    icon: Icon(Icons.bar_chart_outlined),
+                    label: '统计',
+                  ),
+                  NavigationDestination(
+                    icon: Icon(Icons.settings_outlined),
+                    label: '设置',
+                  ),
+                ],
+              ),
+        floatingActionButton: page == 0 && !selecting
+            ? FloatingActionButton.extended(
+                onPressed: _add,
+                icon: const Icon(Icons.add),
+                label: const Text('添加'),
+              )
+            : null,
       ),
-      body: Row(
-        children: [
-          if (wide)
-            NavigationRail(
-              selectedIndex: page,
-              onDestinationSelected: _selectPage,
-              labelType: NavigationRailLabelType.all,
-              destinations: const [
-                NavigationRailDestination(
-                  icon: Icon(Icons.collections_bookmark_outlined),
-                  selectedIcon: Icon(Icons.collections_bookmark),
-                  label: Text('记录'),
-                ),
-                NavigationRailDestination(
-                  icon: Icon(Icons.bar_chart_outlined),
-                  selectedIcon: Icon(Icons.bar_chart),
-                  label: Text('统计'),
-                ),
-                NavigationRailDestination(
-                  icon: Icon(Icons.settings_outlined),
-                  selectedIcon: Icon(Icons.settings),
-                  label: Text('设置'),
-                ),
-              ],
-            ),
-          Expanded(child: body),
-        ],
-      ),
-      bottomNavigationBar: wide
-          ? null
-          : NavigationBar(
-              selectedIndex: page,
-              onDestinationSelected: _selectPage,
-              destinations: const [
-                NavigationDestination(
-                  icon: Icon(Icons.collections_bookmark_outlined),
-                  label: '记录',
-                ),
-                NavigationDestination(
-                  icon: Icon(Icons.bar_chart_outlined),
-                  label: '统计',
-                ),
-                NavigationDestination(
-                  icon: Icon(Icons.settings_outlined),
-                  label: '设置',
-                ),
-              ],
-            ),
-      floatingActionButton: page == 0 && !selecting
-          ? FloatingActionButton.extended(
-              onPressed: _add,
-              icon: const Icon(Icons.add),
-              label: const Text('添加'),
-            )
-          : null,
     );
   }
 
@@ -1779,72 +1926,31 @@ class _HomePageState extends State<HomePage> {
     unawaited(_backgroundSync());
   }
 
-  Future<String?> _seriesNameDialog({String initial = ''}) async {
-    final controller = TextEditingController(text: initial);
-    final name = await showDialog<String>(
-      context: context,
-      builder: (context) => AlertDialog(
-        title: Text(initial.isEmpty ? '新建系列' : '重命名系列'),
-        content: TextField(
-          controller: controller,
-          autofocus: true,
-          maxLength: 60,
-          decoration: const InputDecoration(labelText: '系列名称'),
-          onSubmitted: (value) => Navigator.pop(context, value.trim()),
-        ),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.pop(context),
-            child: const Text('取消'),
-          ),
-          FilledButton(
-            onPressed: () => Navigator.pop(context, controller.text.trim()),
-            child: const Text('保存'),
-          ),
-        ],
-      ),
-    );
-    controller.dispose();
-    return name?.trim().isNotEmpty == true ? name!.trim() : null;
-  }
-
   Future<void> _chooseSeries(List<WatchEntry> target) async {
     if (target.isEmpty) return;
     final names = <String, String>{};
     for (final entry in widget.store.entries) {
       if (entry.seriesId.isNotEmpty) names[entry.seriesId] = entry.seriesName;
     }
-    final chosen = await showDialog<String>(
-      context: context,
-      builder: (context) => SimpleDialog(
-        title: const Text('加入系列'),
-        children: [
-          SimpleDialogOption(
-            onPressed: () => Navigator.pop(context, '__new__'),
-            child: const ListTile(
-              leading: Icon(Icons.create_new_folder_outlined),
-              title: Text('新建系列'),
-            ),
-          ),
-          for (final entry in names.entries)
-            SimpleDialogOption(
-              onPressed: () => Navigator.pop(context, entry.key),
-              child: ListTile(
-                leading: const Icon(Icons.folder_outlined),
-                title: Text(entry.value),
-              ),
-            ),
-        ],
-      ),
+    final chosen = await showSeriesPicker(
+      context,
+      names,
+      currentId: target.length == 1 ? target.first.seriesId : '',
+      suggestedName: target.first.title,
     );
     if (chosen == null || !mounted) return;
-    if (chosen == '__new__') {
-      final name = await _seriesNameDialog();
-      if (name == null || !mounted) return;
-      await _writeSeries(target, newEntryId(), name);
-    } else {
-      await _writeSeries(target, chosen, names[chosen] ?? '系列');
+    final moving = target
+        .where(
+          (entry) => entry.seriesId.isNotEmpty && entry.seriesId != chosen.id,
+        )
+        .length;
+    if (chosen.id.isNotEmpty &&
+        moving > 0 &&
+        !await confirmSeriesMove(context, moving, chosen.name)) {
+      return;
     }
+    if (!mounted) return;
+    await _writeSeries(target, chosen.id, chosen.name);
   }
 
   Future<void> _renameSeries(String id, String name) async {
@@ -1858,6 +1964,7 @@ class _HomePageState extends State<HomePage> {
         builder: (_) => SeriesEditorPage(
           entries: widget.store.entries,
           initialName: name,
+          editingSeriesId: id ?? '',
           selectedIds: widget.store.entries
               .where((entry) => entry.seriesId == id && id != null)
               .map((entry) => entry.id)
@@ -1949,6 +2056,190 @@ class _HomePageState extends State<HomePage> {
     if (mounted) setState(() => selectedSeriesIds.clear());
   }
 
+  void _scrollWhileDragging(Offset globalPosition) {
+    dragPointer = globalPosition;
+    dragScrollTimer ??= Timer.periodic(
+      const Duration(milliseconds: 16),
+      (_) => _tickDragScroll(),
+    );
+    _tickDragScroll();
+  }
+
+  void _stopDragScroll() {
+    dragScrollTimer?.cancel();
+    dragScrollTimer = null;
+    dragPointer = null;
+    dragEdgeDirection = 0;
+    dragEdgeTicks = 0;
+  }
+
+  void _tickDragScroll() {
+    if (!libraryScrollController.hasClients || dragPointer == null) return;
+    final box = libraryGridKey.currentContext?.findRenderObject();
+    if (box is! RenderBox) return;
+    final local = box.globalToLocal(dragPointer!);
+    if (local.dx < 0 || local.dx > box.size.width) {
+      dragEdgeDirection = 0;
+      dragEdgeTicks = 0;
+      return;
+    }
+    final edge = (box.size.height / 3).clamp(32.0, 96.0);
+    int direction;
+    double distance;
+    if (local.dy < edge && local.dy > -32) {
+      direction = -1;
+      distance = local.dy;
+    } else if (local.dy > box.size.height - edge &&
+        local.dy < box.size.height + 32) {
+      direction = 1;
+      distance = box.size.height - local.dy;
+    } else {
+      dragEdgeDirection = 0;
+      dragEdgeTicks = 0;
+      return;
+    }
+    if (direction != dragEdgeDirection) {
+      dragEdgeDirection = direction;
+      dragEdgeTicks = 0;
+    }
+    dragEdgeTicks++;
+    final proximity = 1 - distance.clamp(0.0, edge) / edge;
+    final acceleration = 1 + (dragEdgeTicks / 90).clamp(0.0, 1.5);
+    final step = (3 + 16 * proximity * proximity) * acceleration;
+    final max = libraryScrollController.position.maxScrollExtent;
+    final current = libraryScrollController.offset;
+    final next = (current + direction * step).clamp(0.0, max);
+    if (next != current) {
+      libraryScrollController.jumpTo(next);
+    }
+  }
+
+  Future<void> _moveLibraryItem(
+    String source,
+    String target,
+    bool after,
+  ) async {
+    if (!_canArrange(sort) || source == target) return;
+    final allEntries = widget.store.entries
+      ..sort((a, b) => _compareEntries(a, b, sort, sortDescending));
+    final groups = <String, List<WatchEntry>>{};
+    for (final entry in allEntries) {
+      if (entry.seriesId.isNotEmpty) {
+        groups.putIfAbsent(entry.seriesId, () => []).add(entry);
+      }
+    }
+    final canonicalItems = <Object>[
+      ...groups.values,
+      ...allEntries.where((entry) => entry.seriesId.isEmpty),
+    ]..sort((a, b) => _compareLibraryItems(a, b, sort, sortDescending));
+    final saved = widget.store.manualOrder(manualOrderKey);
+    final orderedItems = applyManualOrder(
+      canonicalItems,
+      saved?.itemKeys ?? const [],
+      _libraryKey,
+    );
+    final orderedEntries = applyManualOrder(
+      allEntries,
+      saved?.entryIds ?? const [],
+      (entry) => entry.id,
+    );
+    final itemKeys = orderedItems.map(_libraryKey).toList();
+    final entryIds = orderedEntries.map((entry) => entry.id).toList();
+    final byId = {for (final entry in allEntries) entry.id: entry};
+    final sourceEntry = source.startsWith('e:')
+        ? byId[source.substring(2)]
+        : null;
+    final targetEntry = target.startsWith('e:')
+        ? byId[target.substring(2)]
+        : null;
+    final sourceGroup = source.startsWith('s:')
+        ? groups[source.substring(2)]
+        : null;
+    final targetGroup = target.startsWith('s:')
+        ? groups[target.substring(2)]
+        : null;
+    if (sourceEntry == null && sourceGroup == null) return;
+    if (targetEntry == null && targetGroup == null) return;
+
+    List<String>? nextItems;
+    if (sourceGroup != null || sourceEntry?.seriesId.isEmpty == true) {
+      final targetItemKey = targetGroup != null
+          ? 's:${targetGroup.first.seriesId}'
+          : targetEntry?.seriesId.isNotEmpty == true
+          ? 's:${targetEntry!.seriesId}'
+          : target;
+      nextItems = movedOrder(
+        orderedItems.map((item) => _itemPlacement(item, sort)).toList(),
+        source,
+        targetItemKey,
+        after: after,
+        pinWatching: sort == LibrarySort.lastWatch,
+      );
+      if (nextItems == null && source != targetItemKey) {
+        if (mounted) {
+          ScaffoldMessenger.of(context)
+              .showSnackBar(const SnackBar(content: Text('在看作品需要保持在前面')));
+        }
+        return;
+      }
+    }
+
+    List<String>? nextEntries;
+    if (sourceEntry != null) {
+      final targetId = targetGroup == null
+          ? targetEntry!.id
+          : (after
+                ? entryIds.lastWhere(
+                    (id) => byId[id]?.seriesId == targetGroup.first.seriesId,
+                  )
+                : entryIds.firstWhere(
+                    (id) => byId[id]?.seriesId == targetGroup.first.seriesId,
+                  ));
+      nextEntries = movedOrder(
+        orderedEntries.map((entry) => _entryPlacement(entry, sort)).toList(),
+        'e:${sourceEntry.id}',
+        'e:$targetId',
+        after: after,
+        pinWatching: sort == LibrarySort.lastWatch,
+      )?.map((key) => key.substring(2)).toList();
+      if (nextEntries == null && sourceEntry.id != targetId) {
+        if (mounted) {
+          ScaffoldMessenger.of(context)
+              .showSnackBar(const SnackBar(content: Text('在看作品需要保持在前面')));
+        }
+        return;
+      }
+    } else if (sourceGroup != null) {
+      final movingIds = sourceGroup.map((entry) => entry.id).toSet();
+      nextEntries = [...entryIds]..removeWhere(movingIds.contains);
+      final targetIds =
+          targetGroup?.map((entry) => entry.id).toSet() ?? {targetEntry!.id};
+      final positions = [
+        for (var i = 0; i < nextEntries.length; i++)
+          if (targetIds.contains(nextEntries[i])) i,
+      ];
+      if (positions.isEmpty) return;
+      final insertion = after ? positions.last + 1 : positions.first;
+      nextEntries.insertAll(insertion, entryIds.where(movingIds.contains));
+    }
+    final finalItems = nextItems ?? itemKeys;
+    final finalEntries = nextEntries ?? entryIds;
+    if (listEquals(finalItems, itemKeys) &&
+        listEquals(finalEntries, entryIds)) {
+      return;
+    }
+    await widget.store.putManualOrder(
+      manualOrderKey,
+      itemKeys: finalItems,
+      entryIds: finalEntries,
+    );
+    manualOrderSyncTimer?.cancel();
+    manualOrderSyncTimer = Timer(
+      const Duration(seconds: 2),
+      () => unawaited(_backgroundSync()),
+    );
+  }
+
   Widget _library() {
     final allSeries = <String, List<WatchEntry>>{};
     for (final entry in widget.store.entries) {
@@ -1959,7 +2250,7 @@ class _HomePageState extends State<HomePage> {
     if (openSeriesId != null && !allSeries.containsKey(openSeriesId)) {
       openSeriesId = null;
     }
-    final entries = widget.store.entries
+    var entries = widget.store.entries
         .where(
           (e) =>
               (openSeriesId != null
@@ -1972,6 +2263,14 @@ class _HomePageState extends State<HomePage> {
         )
         .toList();
     entries.sort((a, b) => _compareEntries(a, b, sort, sortDescending));
+    final manualOrder = widget.store.manualOrder(manualOrderKey);
+    if (_canArrange(sort) && manualOrder != null) {
+      entries = applyManualOrder(
+        entries,
+        manualOrder.entryIds,
+        (entry) => entry.id,
+      );
+    }
     final showingSeries = seriesOnly && openSeriesId == null;
     final showingAll = !seriesOnly && filter == null && openSeriesId == null;
     final seriesItems = allSeries.values
@@ -1987,11 +2286,26 @@ class _HomePageState extends State<HomePage> {
               ),
         )
         .toList();
-    final displayItems = <Object>[
+    var displayItems = <Object>[
       if (showingSeries || showingAll) ...seriesItems,
       if (!showingSeries)
         ...entries.where((entry) => !showingAll || entry.seriesId.isEmpty),
-    ]..sort((a, b) => _compareLibraryItems(a, b, sort, sortDescending));
+    ];
+    if (showingAll || showingSeries) {
+      displayItems.sort(
+        (a, b) => _compareLibraryItems(a, b, sort, sortDescending),
+      );
+    }
+    if (_canArrange(sort) &&
+        manualOrder != null &&
+        openSeriesId == null &&
+        (showingAll || showingSeries)) {
+      displayItems = applyManualOrder(
+        displayItems,
+        manualOrder.itemKeys,
+        _libraryKey,
+      );
+    }
     final allVisibleSelected =
         displayItems.isNotEmpty &&
         displayItems.every(
@@ -2069,10 +2383,13 @@ class _HomePageState extends State<HomePage> {
                       IconButton(
                         tooltip: '返回系列',
                         icon: const Icon(Icons.arrow_back),
-                        onPressed: () => setState(() {
-                          openSeriesId = null;
-                          query = '';
-                        }),
+                        onPressed: () {
+                          librarySearchController.clear();
+                          setState(() {
+                            openSeriesId = null;
+                            query = '';
+                          });
+                        },
                       ),
                     PopupMenuButton<LibrarySort>(
                       tooltip: '按时间排序',
@@ -2157,10 +2474,17 @@ class _HomePageState extends State<HomePage> {
                 key: ValueKey(
                   'library-search-${openSeriesId ?? (seriesOnly ? 'series' : 'works')}',
                 ),
+                controller: librarySearchController,
+                focusNode: librarySearchFocus,
+                textInputAction: TextInputAction.search,
                 onChanged: (v) => setState(() {
                   query = v;
                   selectedIds.clear();
                 }),
+                onSubmitted: (value) {
+                  unawaited(_rememberLibrarySearch(value));
+                  librarySearchFocus.unfocus();
+                },
                 decoration: InputDecoration(
                   prefixIcon: const Icon(Icons.search),
                   hintText: '搜索我的记录',
@@ -2169,6 +2493,77 @@ class _HomePageState extends State<HomePage> {
                 ),
               ),
             ),
+            if (librarySearchFocused &&
+                query.trim().isEmpty &&
+                librarySearchHistory.isNotEmpty)
+              Padding(
+                padding: const EdgeInsets.symmetric(horizontal: 20),
+                child: Card(
+                  child: Column(
+                    children: [
+                      Padding(
+                        padding: const EdgeInsets.fromLTRB(16, 4, 8, 0),
+                        child: Row(
+                          children: [
+                            const Expanded(child: Text('最近搜索')),
+                            TextButton(
+                              onPressed: () async {
+                                await ContentCache.instance.clearSearchHistory(
+                                  'library',
+                                );
+                                if (mounted) {
+                                  setState(() => librarySearchHistory = []);
+                                }
+                              },
+                              child: const Text('清空'),
+                            ),
+                          ],
+                        ),
+                      ),
+                      SizedBox(
+                        height:
+                            MediaQuery.sizeOf(context).height -
+                                    MediaQuery.viewInsetsOf(context).bottom <
+                                600
+                            ? 48
+                            : librarySearchHistory.length.clamp(1, 4) * 48.0,
+                        child: ListView.builder(
+                          itemCount: librarySearchHistory.length,
+                          itemBuilder: (context, index) {
+                            final term = librarySearchHistory[index];
+                            return ListTile(
+                              dense: true,
+                              leading: const Icon(Icons.history, size: 20),
+                              title: Text(
+                                term,
+                                maxLines: 1,
+                                overflow: TextOverflow.ellipsis,
+                              ),
+                              trailing: IconButton(
+                                tooltip: '删除搜索记录',
+                                icon: const Icon(Icons.close, size: 18),
+                                onPressed: () async {
+                                  final next = await ContentCache.instance
+                                      .removeSearchHistory('library', term);
+                                  if (mounted) {
+                                    setState(() => librarySearchHistory = next);
+                                  }
+                                },
+                              ),
+                              onTap: () {
+                                librarySearchController.text = term;
+                                setState(() => query = term);
+                                unawaited(_rememberLibrarySearch(term));
+                                librarySearchFocus.unfocus();
+                              },
+                            );
+                          },
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+              ),
             SizedBox(
               height: 46,
               child: ListView(
@@ -2298,6 +2693,8 @@ class _HomePageState extends State<HomePage> {
                             ? 2
                             : 1;
                         return GridView.builder(
+                          key: libraryGridKey,
+                          controller: libraryScrollController,
                           padding: const EdgeInsets.fromLTRB(16, 8, 16, 100),
                           gridDelegate:
                               SliverGridDelegateWithFixedCrossAxisCount(
@@ -2307,10 +2704,25 @@ class _HomePageState extends State<HomePage> {
                                 mainAxisSpacing: 4,
                               ),
                           itemCount: displayItems.length,
-                          itemBuilder: (_, i) => switch (displayItems[i]) {
-                            WatchEntry entry => _entryCard(entry),
-                            List<WatchEntry> members => _seriesCard(members),
-                            _ => const SizedBox.shrink(),
+                          itemBuilder: (_, i) {
+                            final item = displayItems[i];
+                            final card = switch (item) {
+                              WatchEntry entry => _entryCard(entry),
+                              List<WatchEntry> members => _seriesCard(members),
+                              _ => const SizedBox.shrink(),
+                            };
+                            if (!selecting || !_canArrange(sort)) return card;
+                            return ManualDropTarget(
+                              itemKey: _libraryKey(item),
+                              onDrop: (source, after) => unawaited(
+                                _moveLibraryItem(
+                                  source,
+                                  _libraryKey(item),
+                                  after,
+                                ),
+                              ),
+                              child: card,
+                            );
                           },
                         );
                       },
@@ -2381,6 +2793,51 @@ class _HomePageState extends State<HomePage> {
     ),
   );
 
+  Widget? _dragHandle(Object item) {
+    if (!selecting ||
+        !_canArrange(sort) ||
+        !_itemPlacement(item, sort).draggable) {
+      return null;
+    }
+    final title = item is WatchEntry
+        ? item.title
+        : (item as List<WatchEntry>).first.seriesName;
+    final feedback = Material(
+      elevation: 8,
+      borderRadius: BorderRadius.circular(12),
+      color: Theme.of(context).colorScheme.surface,
+      child: SizedBox(
+        width: 240,
+        child: Padding(
+          padding: const EdgeInsets.all(12),
+          child: Text(title, maxLines: 2, overflow: TextOverflow.ellipsis),
+        ),
+      ),
+    );
+    const handle = Padding(
+      padding: EdgeInsets.all(8),
+      child: Icon(Icons.drag_indicator, semanticLabel: '拖动排序'),
+    );
+    if (Platform.isIOS || Platform.isAndroid) {
+      return LongPressDraggable<String>(
+        data: _libraryKey(item),
+        maxSimultaneousDrags: 1,
+        onDragUpdate: (details) => _scrollWhileDragging(details.globalPosition),
+        onDragEnd: (_) => _stopDragScroll(),
+        feedback: feedback,
+        child: handle,
+      );
+    }
+    return Draggable<String>(
+      data: _libraryKey(item),
+      maxSimultaneousDrags: 1,
+      onDragUpdate: (details) => _scrollWhileDragging(details.globalPosition),
+      onDragEnd: (_) => _stopDragScroll(),
+      feedback: feedback,
+      child: handle,
+    );
+  }
+
   Widget _seriesCard(List<WatchEntry> members) {
     final ordered = [...members]
       ..sort((a, b) => _compareEntries(a, b, LibrarySort.firstWatch, false));
@@ -2403,16 +2860,21 @@ class _HomePageState extends State<HomePage> {
     return Card(
       child: InkWell(
         borderRadius: BorderRadius.circular(16),
-        onTap: () => selecting
-            ? setState(() {
-                if (!selectedSeriesIds.add(first.seriesId)) {
-                  selectedSeriesIds.remove(first.seriesId);
-                }
-              })
-            : setState(() {
-                openSeriesId = first.seriesId;
-                query = '';
-              }),
+        onTap: () {
+          if (selecting) {
+            setState(() {
+              if (!selectedSeriesIds.add(first.seriesId)) {
+                selectedSeriesIds.remove(first.seriesId);
+              }
+            });
+          } else {
+            librarySearchController.clear();
+            setState(() {
+              openSeriesId = first.seriesId;
+              query = '';
+            });
+          }
+        },
         child: Padding(
           padding: const EdgeInsets.all(12),
           child: Row(
@@ -2494,6 +2956,7 @@ class _HomePageState extends State<HomePage> {
                               ),
                             ],
                           ),
+                        ?_dragHandle(members),
                       ],
                     ),
                     const SizedBox(height: 8),
@@ -2624,6 +3087,7 @@ class _HomePageState extends State<HomePage> {
                                   ),
                                 ],
                               ),
+                            ?_dragHandle(item),
                           ],
                         ),
                         const SizedBox(height: 6),
@@ -2975,6 +3439,47 @@ class _HomePageState extends State<HomePage> {
                       );
                     },
                   ),
+                  const Divider(),
+                  ListTile(
+                    contentPadding: EdgeInsets.zero,
+                    leading: const Icon(Icons.restart_alt),
+                    title: const Text('恢复默认顺序'),
+                    subtitle: const Text('清除手动拖动的位置，按原排序规则显示'),
+                    enabled: widget.store.manualOrders.values.any(
+                      (order) =>
+                          order.itemKeys.isNotEmpty ||
+                          order.entryIds.isNotEmpty,
+                    ),
+                    onTap: () async {
+                      final confirmed = await showDialog<bool>(
+                        context: context,
+                        builder: (dialogContext) => AlertDialog(
+                          title: const Text('恢复默认顺序？'),
+                          content: const Text('所有时间排序中的手动调整将清除，作品日期和记录会保留。'),
+                          actions: [
+                            TextButton(
+                              onPressed: () =>
+                                  Navigator.pop(dialogContext, false),
+                              child: const Text('取消'),
+                            ),
+                            FilledButton(
+                              onPressed: () =>
+                                  Navigator.pop(dialogContext, true),
+                              child: const Text('恢复'),
+                            ),
+                          ],
+                        ),
+                      );
+                      if (confirmed != true) return;
+                      await widget.store.clearManualOrders();
+                      if (mounted) {
+                        ScaffoldMessenger.of(context).showSnackBar(
+                          const SnackBar(content: Text('已恢复默认顺序')),
+                        );
+                      }
+                      unawaited(_backgroundSync());
+                    },
+                  ),
                 ],
               ),
             ),
@@ -3163,7 +3668,7 @@ class _HomePageState extends State<HomePage> {
             child: ListTile(
               leading: const Icon(Icons.cleaning_services_outlined),
               title: const Text('清除内容缓存'),
-              subtitle: const Text('删除本机封面和 Bangumi 搜索缓存；追番记录不会删除'),
+              subtitle: const Text('删除本机封面、Bangumi 内容和搜索历史；追番记录不会删除'),
               trailing: const Icon(Icons.chevron_right),
               onTap: _clearContentCache,
             ),
@@ -3368,15 +3873,220 @@ class SeriesEditResult {
   final Set<String> ids;
 }
 
+class ManualDropTarget extends StatefulWidget {
+  const ManualDropTarget({
+    super.key,
+    required this.itemKey,
+    required this.onDrop,
+    required this.child,
+  });
+
+  final String itemKey;
+  final void Function(String source, bool after) onDrop;
+  final Widget child;
+
+  @override
+  State<ManualDropTarget> createState() => _ManualDropTargetState();
+}
+
+class _ManualDropTargetState extends State<ManualDropTarget> {
+  bool after = false;
+
+  void _updateSide(Offset globalPosition) {
+    final box = context.findRenderObject();
+    if (box is! RenderBox) return;
+    final next = box.globalToLocal(globalPosition).dy >= box.size.height / 2;
+    if (next != after) setState(() => after = next);
+  }
+
+  @override
+  Widget build(BuildContext context) => DragTarget<String>(
+    onWillAcceptWithDetails: (details) => details.data != widget.itemKey,
+    onMove: (details) => _updateSide(details.offset),
+    onAcceptWithDetails: (details) {
+      _updateSide(details.offset);
+      widget.onDrop(details.data, after);
+    },
+    builder: (context, candidates, rejected) => Stack(
+      children: [
+        widget.child,
+        if (candidates.isNotEmpty)
+          Positioned(
+            left: 4,
+            right: 4,
+            top: after ? null : 0,
+            bottom: after ? 0 : null,
+            child: Container(
+              height: 3,
+              decoration: BoxDecoration(
+                color: Theme.of(context).colorScheme.primary,
+                borderRadius: BorderRadius.circular(2),
+              ),
+            ),
+          ),
+      ],
+    ),
+  );
+}
+
+typedef SeriesSelection = ({String id, String name});
+
+Future<bool> confirmSeriesMove(
+  BuildContext context,
+  int count,
+  String targetName,
+) async =>
+    await showDialog<bool>(
+      context: context,
+      builder: (dialogContext) => AlertDialog(
+        title: const Text('移动作品到其他系列？'),
+        content: Text('将 $count 部作品移入「$targetName」？原系列的其他作品会保留。'),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(dialogContext, false),
+            child: const Text('取消'),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.pop(dialogContext, true),
+            child: const Text('移动'),
+          ),
+        ],
+      ),
+    ) ??
+    false;
+
+Future<SeriesSelection?> showSeriesPicker(
+  BuildContext context,
+  Map<String, String> series, {
+  String currentId = '',
+  String suggestedName = '',
+}) async {
+  final choice = await showDialog<String>(
+    context: context,
+    builder: (dialogContext) {
+      String search = '';
+      return StatefulBuilder(
+        builder: (context, update) {
+          final visible =
+              series.entries
+                  .where(
+                    (entry) => entry.value.toLowerCase().contains(
+                      search.trim().toLowerCase(),
+                    ),
+                  )
+                  .toList()
+                ..sort((a, b) {
+                  if (a.key == currentId) return -1;
+                  if (b.key == currentId) return 1;
+                  return a.value.compareTo(b.value);
+                });
+          return AlertDialog(
+            title: const Text('所属系列'),
+            content: SizedBox(
+              width: 420,
+              height: 340,
+              child: Column(
+                children: [
+                  TextField(
+                    key: const ValueKey('series-picker-search'),
+                    autofocus: true,
+                    onChanged: (value) => update(() => search = value),
+                    decoration: const InputDecoration(
+                      prefixIcon: Icon(Icons.search),
+                      hintText: '搜索系列',
+                    ),
+                  ),
+                  const SizedBox(height: 8),
+                  Expanded(
+                    child: ListView(
+                      children: [
+                        ListTile(
+                          leading: const Icon(Icons.create_new_folder_outlined),
+                          title: const Text('新建系列'),
+                          onTap: () => Navigator.pop(dialogContext, '__new__'),
+                        ),
+                        if (currentId.isNotEmpty)
+                          ListTile(
+                            leading: const Icon(Icons.folder_off_outlined),
+                            title: const Text('移出系列'),
+                            onTap: () =>
+                                Navigator.pop(dialogContext, '__remove__'),
+                          ),
+                        for (final entry in visible)
+                          ListTile(
+                            leading: Icon(
+                              entry.key == currentId
+                                  ? Icons.check_circle_outline
+                                  : Icons.folder_outlined,
+                            ),
+                            title: Text(entry.value),
+                            onTap: () =>
+                                Navigator.pop(dialogContext, entry.key),
+                          ),
+                      ],
+                    ),
+                  ),
+                ],
+              ),
+            ),
+            actions: [
+              TextButton(
+                onPressed: () => Navigator.pop(dialogContext),
+                child: const Text('取消'),
+              ),
+            ],
+          );
+        },
+      );
+    },
+  );
+  if (choice == null || !context.mounted) return null;
+  if (choice == '__remove__') return (id: '', name: '');
+  if (choice != '__new__') {
+    final name = series[choice];
+    return name == null ? null : (id: choice, name: name);
+  }
+  var draftName = suggestedName;
+  final name = await showDialog<String>(
+    context: context,
+    builder: (dialogContext) => AlertDialog(
+      title: const Text('新建系列'),
+      content: TextFormField(
+        key: const ValueKey('new-series-name'),
+        initialValue: suggestedName,
+        autofocus: true,
+        maxLength: 60,
+        decoration: const InputDecoration(labelText: '系列名称'),
+        onChanged: (value) => draftName = value,
+        onFieldSubmitted: (value) => Navigator.pop(dialogContext, value.trim()),
+      ),
+      actions: [
+        TextButton(
+          onPressed: () => Navigator.pop(dialogContext),
+          child: const Text('取消'),
+        ),
+        FilledButton(
+          onPressed: () => Navigator.pop(dialogContext, draftName.trim()),
+          child: const Text('创建'),
+        ),
+      ],
+    ),
+  );
+  if (name == null || name.trim().isEmpty) return null;
+  return (id: newEntryId(), name: name.trim());
+}
+
 class SeriesEditorPage extends StatefulWidget {
   const SeriesEditorPage({
     super.key,
     required this.entries,
     this.initialName = '',
+    this.editingSeriesId = '',
     this.selectedIds = const {},
   });
   final List<WatchEntry> entries;
   final String initialName;
+  final String editingSeriesId;
   final Set<String> selectedIds;
 
   @override
@@ -3391,6 +4101,7 @@ class _SeriesEditorPageState extends State<SeriesEditorPage> {
   late bool nameEdited = widget.initialName.isNotEmpty;
   WatchStatus? filter;
   String search = '';
+  bool onlyUnassigned = false;
 
   String _suggestName() {
     final selected = [
@@ -3442,15 +4153,27 @@ class _SeriesEditorPageState extends State<SeriesEditorPage> {
             .where(
               (entry) =>
                   (filter == null || entry.status == filter) &&
+                  (!onlyUnassigned ||
+                      entry.seriesId.isEmpty ||
+                      chosen.contains(entry.id)) &&
                   (search.isEmpty ||
                       '${entry.title} ${entry.originalTitle}'
                           .toLowerCase()
                           .contains(search.toLowerCase())),
             )
             .toList()
-          ..sort(
-            (a, b) => _compareEntries(a, b, LibrarySort.firstWatch, false),
-          );
+          ..sort((a, b) {
+            int rank(WatchEntry entry) => chosen.contains(entry.id)
+                ? 0
+                : entry.seriesId.isEmpty ||
+                      entry.seriesId == widget.editingSeriesId
+                ? 1
+                : 2;
+            final group = rank(a).compareTo(rank(b));
+            return group != 0
+                ? group
+                : _compareEntries(a, b, LibrarySort.firstWatch, false);
+          });
     return Scaffold(
       appBar: AppBar(title: Text(widget.initialName.isEmpty ? '添加系列' : '编辑系列')),
       body: Center(
@@ -3500,6 +4223,15 @@ class _SeriesEditorPageState extends State<SeriesEditorPage> {
                           onSelected: (_) => setState(() => filter = status),
                         ),
                       ),
+                    Padding(
+                      padding: const EdgeInsets.only(right: 8),
+                      child: FilterChip(
+                        label: const Text('只看未加入'),
+                        selected: onlyUnassigned,
+                        onSelected: (value) =>
+                            setState(() => onlyUnassigned = value),
+                      ),
+                    ),
                   ],
                 ),
               ),
@@ -3508,17 +4240,34 @@ class _SeriesEditorPageState extends State<SeriesEditorPage> {
                   itemCount: visible.length,
                   itemBuilder: (context, index) {
                     final entry = visible[index];
-                    return CheckboxListTile(
-                      value: chosen.contains(entry.id),
-                      onChanged: (value) => _toggleChosen(entry, value == true),
-                      secondary: Poster(
-                        url: entry.coverUrl,
-                        width: 40,
-                        height: 56,
-                      ),
-                      title: Text(entry.title),
-                      subtitle: Text(
-                        '${_statusName(entry.status)} · ${_date(entry.firstWatchDate, entry.firstWatchPrecision)}',
+                    final inOtherSeries =
+                        entry.seriesId.isNotEmpty &&
+                        entry.seriesId != widget.editingSeriesId;
+                    return Opacity(
+                      opacity: inOtherSeries ? 0.72 : 1,
+                      child: CheckboxListTile(
+                        value: chosen.contains(entry.id),
+                        onChanged: (value) =>
+                            _toggleChosen(entry, value == true),
+                        secondary: Poster(
+                          url: entry.coverUrl,
+                          width: 40,
+                          height: 56,
+                        ),
+                        title: Text(entry.title),
+                        subtitle: Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: [
+                            Text(
+                              '${_statusName(entry.status)} · ${_date(entry.firstWatchDate, entry.firstWatchPrecision)}',
+                            ),
+                            if (inOtherSeries)
+                              Text(
+                                entry.seriesName,
+                                style: Theme.of(context).textTheme.bodySmall,
+                              ),
+                          ],
+                        ),
                       ),
                     );
                   },
@@ -3531,7 +4280,7 @@ class _SeriesEditorPageState extends State<SeriesEditorPage> {
                   child: SizedBox(
                     width: double.infinity,
                     child: FilledButton(
-                      onPressed: () {
+                      onPressed: () async {
                         final name = nameController.text.trim();
                         if (name.isEmpty || chosen.isEmpty) {
                           ScaffoldMessenger.of(context).showSnackBar(
@@ -3539,6 +4288,19 @@ class _SeriesEditorPageState extends State<SeriesEditorPage> {
                           );
                           return;
                         }
+                        final moving = widget.entries
+                            .where(
+                              (entry) =>
+                                  chosen.contains(entry.id) &&
+                                  entry.seriesId.isNotEmpty &&
+                                  entry.seriesId != widget.editingSeriesId,
+                            )
+                            .length;
+                        if (moving > 0 &&
+                            !await confirmSeriesMove(context, moving, name)) {
+                          return;
+                        }
+                        if (!context.mounted) return;
                         Navigator.pop(
                           context,
                           SeriesEditResult(name, {...chosen}),
@@ -3610,10 +4372,38 @@ class BangumiSearchPage extends StatefulWidget {
 
 class _BangumiSearchPageState extends State<BangumiSearchPage> {
   final queryController = TextEditingController();
+  List<String> recentSearches = [];
   List<BangumiSubject> results = [];
   bool loading = false;
   String? error;
   int generation = 0;
+
+  @override
+  void initState() {
+    super.initState();
+    unawaited(_loadHistory());
+  }
+
+  Future<void> _loadHistory() async {
+    try {
+      final history = await ContentCache.instance.searchHistory('bangumi');
+      if (mounted) setState(() => recentSearches = history);
+    } catch (_) {
+      // Bangumi search remains available when local cache cannot be read.
+    }
+  }
+
+  Future<void> _remember(String term) async {
+    try {
+      final history = await ContentCache.instance.addSearchHistory(
+        'bangumi',
+        term,
+      );
+      if (mounted) setState(() => recentSearches = history);
+    } catch (_) {
+      // Search requests do not depend on saving their history.
+    }
+  }
 
   @override
   void dispose() {
@@ -3623,7 +4413,8 @@ class _BangumiSearchPageState extends State<BangumiSearchPage> {
 
   Future<void> search(String query) async {
     final current = ++generation;
-    if (query.trim().isEmpty) {
+    final term = query.trim();
+    if (term.isEmpty) {
       setState(() {
         results = [];
         error = null;
@@ -3634,8 +4425,9 @@ class _BangumiSearchPageState extends State<BangumiSearchPage> {
       loading = true;
       error = null;
     });
+    unawaited(_remember(term));
     try {
-      final found = await BangumiClient(token: widget.token).search(query);
+      final found = await BangumiClient(token: widget.token).search(term);
       if (mounted && current == generation) setState(() => results = found);
     } catch (e) {
       if (mounted && current == generation) setState(() => error = '$e');
@@ -3668,7 +4460,11 @@ class _BangumiSearchPageState extends State<BangumiSearchPage> {
               child: TextField(
                 autofocus: true,
                 controller: queryController,
+                textInputAction: TextInputAction.search,
                 onSubmitted: search,
+                onChanged: (value) => setState(() {
+                  if (value.isEmpty) results = [];
+                }),
                 decoration: InputDecoration(
                   prefixIcon: const Icon(Icons.search),
                   hintText: '输入动画、电影或剧集名称',
@@ -3682,29 +4478,67 @@ class _BangumiSearchPageState extends State<BangumiSearchPage> {
             if (loading) const LinearProgressIndicator(),
             if (error != null)
               Padding(padding: const EdgeInsets.all(16), child: Text(error!)),
-            Expanded(
-              child: ListView.builder(
-                itemCount: results.length,
-                itemBuilder: (_, i) {
-                  final subject = results[i];
-                  return ListTile(
-                    leading: Poster(
-                      url: subject.coverUrl,
-                      width: 46,
-                      height: 64,
+            if (queryController.text.isEmpty && recentSearches.isNotEmpty)
+              Expanded(
+                child: ListView(
+                  children: [
+                    ListTile(
+                      title: const Text('最近搜索'),
+                      trailing: TextButton(
+                        onPressed: () async {
+                          await ContentCache.instance.clearSearchHistory(
+                            'bangumi',
+                          );
+                          if (mounted) setState(() => recentSearches = []);
+                        },
+                        child: const Text('清空'),
+                      ),
                     ),
-                    title: Text(subject.title),
-                    subtitle: Text(
-                      subject.originalTitle,
-                      maxLines: 1,
-                      overflow: TextOverflow.ellipsis,
-                    ),
-                    trailing: const Icon(Icons.chevron_right),
-                    onTap: () => select(subject),
-                  );
-                },
+                    for (final term in recentSearches)
+                      ListTile(
+                        leading: const Icon(Icons.history),
+                        title: Text(term),
+                        trailing: IconButton(
+                          tooltip: '删除搜索记录',
+                          icon: const Icon(Icons.close),
+                          onPressed: () async {
+                            final next = await ContentCache.instance
+                                .removeSearchHistory('bangumi', term);
+                            if (mounted) setState(() => recentSearches = next);
+                          },
+                        ),
+                        onTap: () {
+                          queryController.text = term;
+                          search(term);
+                        },
+                      ),
+                  ],
+                ),
+              )
+            else
+              Expanded(
+                child: ListView.builder(
+                  itemCount: results.length,
+                  itemBuilder: (_, i) {
+                    final subject = results[i];
+                    return ListTile(
+                      leading: Poster(
+                        url: subject.coverUrl,
+                        width: 46,
+                        height: 64,
+                      ),
+                      title: Text(subject.title),
+                      subtitle: Text(
+                        subject.originalTitle,
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                      ),
+                      trailing: const Icon(Icons.chevron_right),
+                      onTap: () => select(subject),
+                    );
+                  },
+                ),
               ),
-            ),
           ],
         ),
       ),
@@ -3713,9 +4547,15 @@ class _BangumiSearchPageState extends State<BangumiSearchPage> {
 }
 
 class EntryEditor extends StatefulWidget {
-  const EntryEditor({super.key, this.entry, this.bangumiToken = ''});
+  const EntryEditor({
+    super.key,
+    this.entry,
+    this.bangumiToken = '',
+    this.seriesOptions = const {},
+  });
   final WatchEntry? entry;
   final String bangumiToken;
+  final Map<String, String> seriesOptions;
   @override
   State<EntryEditor> createState() => _EntryEditorState();
 }
@@ -3731,6 +4571,8 @@ class _EntryEditorState extends State<EntryEditor> {
   late final TextEditingController summary;
   late WatchKind kind;
   late WatchStatus status;
+  late String seriesId;
+  late String seriesName;
   late bool favorite;
   late bool episodeCountManual;
   bool refreshingEpisodeCount = false;
@@ -3754,6 +4596,8 @@ class _EntryEditorState extends State<EntryEditor> {
     summary = TextEditingController(text: e?.summary ?? '');
     kind = e?.kind ?? WatchKind.anime;
     status = e?.status ?? WatchStatus.planned;
+    seriesId = e?.seriesId ?? '';
+    seriesName = e?.seriesName ?? '';
     favorite = e?.favorite ?? false;
     episodeCountManual = e?.episodeCountManual ?? false;
     rating = e?.rating;
@@ -3856,7 +4700,7 @@ class _EntryEditorState extends State<EntryEditor> {
     },
   );
 
-  void save() {
+  Future<void> save() async {
     if (!formKey.currentState!.validate()) return;
     final old = widget.entry;
     final count = int.tryParse(episodeCount.text);
@@ -3889,6 +4733,14 @@ class _EntryEditorState extends State<EntryEditor> {
         return;
       }
     }
+    final oldSeriesId = old?.seriesId ?? '';
+    if (oldSeriesId.isNotEmpty &&
+        seriesId.isNotEmpty &&
+        oldSeriesId != seriesId &&
+        !await confirmSeriesMove(context, 1, seriesName)) {
+      return;
+    }
+    if (!mounted) return;
     final now = DateTime.now().toUtc();
     Navigator.pop(
       context,
@@ -3926,6 +4778,8 @@ class _EntryEditorState extends State<EntryEditor> {
             ? now
             : old?.lastWatchAt,
         kazumiSource: old?.kazumiSource ?? '',
+        seriesId: seriesId,
+        seriesName: seriesName,
         updatedAt: now,
       ),
     );
@@ -4076,6 +4930,30 @@ class _EntryEditorState extends State<EntryEditor> {
                   value: favorite,
                   title: const Text('收藏'),
                   onChanged: (v) => setState(() => favorite = v),
+                ),
+                ListTile(
+                  contentPadding: EdgeInsets.zero,
+                  leading: const Icon(Icons.folder_outlined),
+                  title: const Text('所属系列'),
+                  subtitle: Text(seriesName.isEmpty ? '未加入系列' : seriesName),
+                  trailing: const Icon(Icons.chevron_right),
+                  onTap: () async {
+                    final selected = await showSeriesPicker(
+                      context,
+                      {
+                        ...widget.seriesOptions,
+                        if (seriesId.isNotEmpty) seriesId: seriesName,
+                      },
+                      currentId: seriesId,
+                      suggestedName: title.text.trim(),
+                    );
+                    if (selected != null && mounted) {
+                      setState(() {
+                        seriesId = selected.id;
+                        seriesName = selected.name;
+                      });
+                    }
+                  },
                 ),
                 if (watched) ...[
                   const Divider(),

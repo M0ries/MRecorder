@@ -1,6 +1,7 @@
 import 'dart:convert';
 
 import '../model/watch_entry.dart';
+import '../model/manual_order.dart';
 import 'journal_store.dart';
 
 class ExternalImportService {
@@ -13,6 +14,9 @@ class ExternalImportService {
     bool replaceAll = false,
   }) async {
     final data = jsonDecode(raw);
+    final manualOrders = data is Map
+        ? decodeManualOrders(data['manualOrders'])
+        : <String, ManualOrder>{};
     final values = switch (data) {
       Map map when map['entries'] is List => map['entries'] as List,
       Map map when map['id'] is String => [map],
@@ -55,11 +59,13 @@ class ExternalImportService {
         }
       }
       final changes = <String, WatchEntry>{};
+      final idChanges = <String, String>{};
       for (final entry in wanted) {
         final match =
             byId[entry.id] ??
             (entry.bangumiId == null ? null : byBangumi[entry.bangumiId]);
         final id = match?.id ?? entry.id;
+        if (id != entry.id) idChanges[entry.id] = id;
         if (changes.containsKey(id)) {
           throw const FormatException('替换文件有多条记录对应同一作品');
         }
@@ -75,6 +81,9 @@ class ExternalImportService {
         stamp = stamp.add(const Duration(microseconds: 1));
       }
       await store.putAll(changes.values);
+      await store.replaceManualOrders(
+        remapManualOrderIds(manualOrders, idChanges),
+      );
       return wanted.length;
     }
 
@@ -84,6 +93,7 @@ class ExternalImportService {
         if (item.bangumiId != null) item.bangumiId!: item,
     };
     final changes = <String, WatchEntry>{};
+    final idChanges = <String, String>{};
     for (var item in incoming) {
       if (item.deleted) continue;
       final existing =
@@ -98,6 +108,7 @@ class ExternalImportService {
         continue;
       }
       if (existing != null && existing.id != item.id) {
+        idChanges[item.id] = existing.id;
         item = WatchEntry.fromJson({...item.toJson(), 'id': existing.id});
       }
       if (existing?.deleted == true) {
@@ -115,6 +126,11 @@ class ExternalImportService {
       changes[item.id] = item;
     }
     if (changes.isNotEmpty) await store.putAll(changes.values);
+    if (manualOrders.isNotEmpty) {
+      await store.mergeManualOrders(
+        remapManualOrderIds(manualOrders, idChanges),
+      );
+    }
     return changes.length;
   }
 }

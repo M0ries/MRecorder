@@ -602,8 +602,12 @@ void main() {
           '</d:response></d:multistatus>',
         );
       } else if (request.method == 'GET') {
-        gets++;
-        request.response.write(body);
+        if (request.uri.path.endsWith('/manual-orders.json')) {
+          request.response.statusCode = 404;
+        } else {
+          gets++;
+          request.response.write(body);
+        }
       } else {
         request.response.statusCode = 405;
       }

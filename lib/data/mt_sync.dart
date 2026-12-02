@@ -5,6 +5,7 @@ import 'package:crypto/crypto.dart';
 import 'package:path_provider/path_provider.dart';
 
 import '../model/watch_entry.dart';
+import '../model/manual_order.dart';
 import 'journal_store.dart';
 import 'record_identity.dart';
 import 'webdav.dart';
@@ -142,6 +143,30 @@ class MtSyncService {
       // Newly uploaded files have a new ETag; the next sync fetches just those.
       for (final item in outgoing) {
         next.remove('${item.id}.json');
+      }
+      final remoteOrderRaw = await client.read('MT/manual-orders.json');
+      final remoteOrders = remoteOrderRaw == null
+          ? <String, ManualOrder>{}
+          : decodeManualOrders(jsonDecode(remoteOrderRaw));
+      final mergedOrders = <String, ManualOrder>{...remoteOrders};
+      for (final item in store.manualOrders.entries) {
+        final remoteValue = mergedOrders[item.key];
+        if (remoteValue == null ||
+            item.value.updatedAt.isAfter(remoteValue.updatedAt) ||
+            (item.value.updatedAt.isAtSameMomentAs(remoteValue.updatedAt) &&
+                jsonEncode(item.value.toJson())
+                        .compareTo(jsonEncode(remoteValue.toJson())) >
+                    0)) {
+          mergedOrders[item.key] = item.value;
+        }
+      }
+      await store.mergeManualOrders(mergedOrders);
+      if (jsonEncode(encodeManualOrders(remoteOrders)) !=
+          jsonEncode(encodeManualOrders(mergedOrders))) {
+        await client.write(
+          'MT/manual-orders.json',
+          jsonEncode(encodeManualOrders(mergedOrders)),
+        );
       }
       await directory.create(recursive: true);
       final temporary = File('${cache.path}.tmp');

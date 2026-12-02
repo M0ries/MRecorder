@@ -5,12 +5,24 @@ import 'package:crypto/crypto.dart';
 import 'package:path_provider/path_provider.dart';
 
 class ContentCache {
-  ContentCache._();
+  ContentCache._() : _baseDirectory = null;
+  ContentCache.inDirectory(Directory directory) : _baseDirectory = directory;
   static final instance = ContentCache._();
+  final Directory? _baseDirectory;
   final Map<String, Future<File?>> _covers = {};
+  Future<void> _historyPending = Future<void>.value();
+
+  Future<T> _changeHistory<T>(Future<T> Function() change) {
+    final result = _historyPending.then((_) => change());
+    _historyPending = result.then<void>(
+      (_) {},
+      onError: (Object error, StackTrace stackTrace) {},
+    );
+    return result;
+  }
 
   Future<Directory> _directory() async {
-    final base = await getApplicationCacheDirectory();
+    final base = _baseDirectory ?? await getApplicationCacheDirectory();
     final directory = Directory(
       '${base.path}${Platform.pathSeparator}mt-content',
     );
@@ -19,6 +31,69 @@ class ContentCache {
   }
 
   String _key(String value) => sha256.convert(utf8.encode(value)).toString();
+
+  Future<File> _searchHistoryFile(String scope) async {
+    if (!{'library', 'bangumi'}.contains(scope)) {
+      throw ArgumentError.value(scope, 'scope');
+    }
+    final directory = await _directory();
+    return File('${directory.path}${Platform.pathSeparator}search-$scope.json');
+  }
+
+  Future<List<String>> searchHistory(String scope) async {
+    final file = await _searchHistoryFile(scope);
+    if (!await file.exists()) return [];
+    try {
+      final values = jsonDecode(await file.readAsString());
+      if (values is! List) return [];
+      return values
+          .whereType<String>()
+          .where((v) => v.trim().isNotEmpty)
+          .take(10)
+          .toList();
+    } catch (_) {
+      return [];
+    }
+  }
+
+  Future<List<String>> addSearchHistory(String scope, String query) async {
+    final term = query.trim();
+    if (term.isEmpty) return searchHistory(scope);
+    return _changeHistory(() async {
+      final previous = await searchHistory(scope);
+      final next = [
+        term,
+        ...previous.where((value) => value.toLowerCase() != term.toLowerCase()),
+      ].take(10).toList();
+      await _writeSearchHistory(scope, next);
+      return next;
+    });
+  }
+
+  Future<List<String>> removeSearchHistory(String scope, String query) async {
+    return _changeHistory(() async {
+      final next = (await searchHistory(scope))
+          .where((value) => value != query)
+          .toList();
+      await _writeSearchHistory(scope, next);
+      return next;
+    });
+  }
+
+  Future<void> clearSearchHistory(String scope) async {
+    return _changeHistory(() async {
+      final file = await _searchHistoryFile(scope);
+      if (await file.exists()) await file.delete();
+    });
+  }
+
+  Future<void> _writeSearchHistory(String scope, List<String> values) async {
+    final file = await _searchHistoryFile(scope);
+    final temporary = File('${file.path}.tmp');
+    await temporary.writeAsString(jsonEncode(values), flush: true);
+    if (Platform.isWindows && await file.exists()) await file.delete();
+    await temporary.rename(file.path);
+  }
 
   Future<dynamic> jsonResponse(
     String key,
@@ -91,6 +166,7 @@ class ContentCache {
   }
 
   Future<void> clear() async {
+    await _historyPending;
     _covers.clear();
     final directory = await _directory();
     if (await directory.exists()) await directory.delete(recursive: true);

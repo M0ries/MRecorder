@@ -94,7 +94,7 @@ class WebDavClient {
     );
     request.headers.set(
       HttpHeaders.userAgentHeader,
-      'MRecorder/1.4.5 (Flutter; https://github.com/M0ries/MRecorder)',
+      'MRecorder/1.4.8 (Flutter; https://github.com/M0ries/MRecorder)',
     );
     for (final entry in headers.entries) {
       request.headers.set(entry.key, entry.value);
