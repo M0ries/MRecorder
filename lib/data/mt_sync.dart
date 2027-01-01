@@ -162,13 +162,15 @@ class MtSyncService {
             var candidate = initialItem;
             var exists = remoteExists.contains(candidate.id);
             var etag = remoteEtags[candidate.id];
+            var forceUnconditional = false;
             for (var attempt = 0; attempt < 3; attempt++) {
               try {
+                final useConditional = !forceUnconditional && attempt < 2;
                 final newEtag = await client.write(
                   'MT/records/${candidate.id}.json',
                   jsonEncode(candidate.toJson()),
-                  ifMatch: etag,
-                  ifNoneMatch: !exists && etag == null,
+                  ifMatch: useConditional && exists ? etag : null,
+                  ifNoneMatch: useConditional && !exists && etag == null,
                 );
                 if (newEtag != null) {
                   next['${candidate.id}.json'] = {
@@ -185,12 +187,19 @@ class MtSyncService {
                   'MT/records/${candidate.id}.json',
                 );
                 if (latestRaw == null) {
+                  // Server rejected If-None-Match:* even though file is absent.
                   exists = false;
                   etag = null;
+                  forceUnconditional = true;
                   continue;
                 }
+                final previousEtag = etag;
                 exists = true;
                 etag = latestRaw.version;
+                if (previousEtag != null && previousEtag == etag) {
+                  // Server returned 412 despite matching ETag (e.g. non-standard proxy).
+                  forceUnconditional = true;
+                }
                 final latestEntry = _clampClockSkew(
                   WatchEntry.fromJson(
                     Map<String, dynamic>.from(
@@ -265,11 +274,12 @@ class MtSyncService {
         return;
       }
       try {
+        final useConditional = attempt < 2;
         await client.write(
           'MT/manual-orders.json',
           jsonEncode(encodeManualOrders(mergedOrders)),
-          ifMatch: remoteRead?.version,
-          ifNoneMatch: remoteRead == null,
+          ifMatch: useConditional ? remoteRead?.version : null,
+          ifNoneMatch: useConditional && remoteRead == null,
         );
         return;
       } on DavPreconditionFailedException {

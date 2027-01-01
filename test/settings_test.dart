@@ -57,6 +57,8 @@ void main() {
     await tester.tap(find.text('设置'));
     await tester.pumpAndSettle();
     expect(find.textContaining('GitHub 访问令牌'), findsNothing);
+    await tester.tap(find.text('外观与启动'));
+    await tester.pumpAndSettle();
     final before = Theme.of(tester.element(find.text('配色方案')))
         .colorScheme
         .primary;

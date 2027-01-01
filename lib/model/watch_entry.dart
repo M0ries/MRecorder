@@ -95,6 +95,11 @@ class WatchEntry {
     this.kazumiSource = '',
     this.seriesId = '',
     this.seriesName = '',
+    this.bangumiTags = const [],
+    this.bangumiStudios = const [],
+    this.airDate = '',
+    this.bangumiScore,
+    this.bangumiRank,
     this.deleted = false,
   });
 
@@ -150,6 +155,14 @@ class WatchEntry {
   /// Local display group. Individual Bangumi subjects stay independent.
   final String seriesId;
   final String seriesName;
+
+  /// Cached official Bangumi metadata for statistics and filtering.
+  final List<String> bangumiTags;
+  final List<String> bangumiStudios;
+  final String airDate;
+  final double? bangumiScore;
+  final int? bangumiRank;
+
   final DateTime updatedAt;
   final bool deleted;
 
@@ -182,6 +195,11 @@ class WatchEntry {
     String? kazumiSource,
     String? seriesId,
     String? seriesName,
+    List<String>? bangumiTags,
+    List<String>? bangumiStudios,
+    String? airDate,
+    double? bangumiScore,
+    int? bangumiRank,
     DateTime? updatedAt,
     bool? deleted,
   }) => WatchEntry(
@@ -215,6 +233,11 @@ class WatchEntry {
     kazumiSource: kazumiSource ?? this.kazumiSource,
     seriesId: seriesId ?? this.seriesId,
     seriesName: seriesName ?? this.seriesName,
+    bangumiTags: bangumiTags ?? this.bangumiTags,
+    bangumiStudios: bangumiStudios ?? this.bangumiStudios,
+    airDate: airDate ?? this.airDate,
+    bangumiScore: bangumiScore ?? this.bangumiScore,
+    bangumiRank: bangumiRank ?? this.bangumiRank,
     updatedAt: updatedAt ?? DateTime.now().toUtc(),
     deleted: deleted ?? this.deleted,
   );
@@ -270,6 +293,11 @@ class WatchEntry {
       'kazumiSource': kazumiSource,
       'seriesId': seriesId,
       'seriesName': seriesName,
+      'bangumiTags': bangumiTags,
+      'bangumiStudios': bangumiStudios,
+      'airDate': airDate,
+      'bangumiScore': bangumiScore,
+      'bangumiRank': bangumiRank,
       'updatedAt': updatedAt.toIso8601String(),
       'deleted': deleted,
     };
@@ -355,6 +383,19 @@ class WatchEntry {
       kazumiSource: json['kazumiSource'] as String? ?? '',
       seriesId: json['seriesId'] as String? ?? '',
       seriesName: json['seriesName'] as String? ?? '',
+      bangumiTags: (json['bangumiTags'] as List? ?? const [])
+          .whereType<String>()
+          .map((item) => item.trim())
+          .where((item) => item.isNotEmpty)
+          .toList(),
+      bangumiStudios: (json['bangumiStudios'] as List? ?? const [])
+          .whereType<String>()
+          .map((item) => item.trim())
+          .where((item) => item.isNotEmpty)
+          .toList(),
+      airDate: (json['airDate'] as String? ?? '').trim(),
+      bangumiScore: (json['bangumiScore'] as num?)?.toDouble(),
+      bangumiRank: (json['bangumiRank'] as num?)?.toInt(),
       updatedAt:
           _date(json['updatedAt']) ?? DateTime.fromMillisecondsSinceEpoch(0),
       deleted: json['deleted'] == true,

@@ -4,6 +4,7 @@ import 'dart:io';
 
 import '../model/watch_entry.dart';
 import 'app_version.dart';
+import 'bangumi.dart';
 import 'bangumi_error.dart';
 import 'journal_store.dart';
 
@@ -203,7 +204,7 @@ class BangumiPersonalSync {
 
   static Map<String, dynamic> _local(WatchEntry entry) => {
     'type': _remoteType(entry.status),
-    'rate': entry.rating == null
+    'rate': entry.rating == null || entry.rating! <= 0
         ? 0
         : entry.rating == entry.rating!.roundToDouble()
         ? entry.rating!.toInt()
@@ -282,6 +283,9 @@ class BangumiPersonalSync {
             ? subject['images'] as Map
             : const {};
         final name = (subject['name_cn'] as String? ?? '').trim();
+        final rawScore = (subject['score'] as num?)?.toDouble();
+        final rawRank = (subject['rank'] as num?)?.toInt();
+        final rawDate = subject['date'];
         updates.add(
           WatchEntry(
             id: newEntryId(),
@@ -290,7 +294,9 @@ class BangumiPersonalSync {
                 ? (subject['name'] as String? ?? 'Bangumi #$id')
                 : name,
             originalTitle: subject['name'] as String? ?? '',
-            coverUrl: (images['large'] ?? images['common'] ?? '').toString(),
+            coverUrl: (images['large'] ?? images['common'] ?? '')
+                .toString()
+                .replaceFirst('http://lain.bgm.tv/', 'https://lain.bgm.tv/'),
             kind: (remote['subject_type'] as num?)?.toInt() == 6
                 ? WatchKind.series
                 : WatchKind.anime,
@@ -302,6 +308,10 @@ class BangumiPersonalSync {
             episode: (remoteState['episode'] as int) == 0
                 ? null
                 : remoteState['episode'] as int,
+            bangumiTags: BangumiSubject.extractValidTags(subject['tags']),
+            airDate: rawDate is String ? rawDate.trim() : '',
+            bangumiScore: rawScore != null && rawScore > 0 ? rawScore : null,
+            bangumiRank: rawRank != null && rawRank > 0 ? rawRank : null,
             updatedAt: DateTime.now().toUtc(),
           ),
         );
@@ -333,6 +343,18 @@ class BangumiPersonalSync {
             nextBaseline[field] = rv;
             skipped++;
             continue;
+          }
+          if (field == 'rate' && before == null) {
+            if (lv == 0 && rv != 0) {
+              desired[field] = rv;
+              nextBaseline[field] = rv;
+              continue;
+            }
+            if (lv != 0 && rv == 0) {
+              payload[field] = lv;
+              nextBaseline[field] = lv;
+              continue;
+            }
           }
           if (field == 'comment' && before == null && (lv as String).isEmpty) {
             desired[field] = rv;

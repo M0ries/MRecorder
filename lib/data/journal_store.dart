@@ -269,6 +269,7 @@ class JournalStore extends ChangeNotifier {
     final normalized = _clampFutureTimestamp(entry);
     _entries[normalized.id] = normalized;
     _invalidateCache();
+    notifyListeners();
     await _save();
   }
 
@@ -278,6 +279,7 @@ class JournalStore extends ChangeNotifier {
       _entries[normalized.id] = normalized;
     }
     _invalidateCache();
+    notifyListeners();
     await _save();
   }
 
@@ -286,6 +288,7 @@ class JournalStore extends ChangeNotifier {
     if (entry == null) return;
     _entries[id] = entry.copyWith(deleted: true);
     _invalidateCache();
+    notifyListeners();
     await _save();
   }
 

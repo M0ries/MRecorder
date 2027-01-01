@@ -169,16 +169,24 @@ class WebDavClient {
     throw StateError('WebDAV 读取重试次数已用尽');
   }
 
+  static bool isStrongEtag(String? etag) {
+    if (etag == null) return false;
+    final trimmed = etag.trim();
+    if (trimmed.isEmpty) return false;
+    return !trimmed.startsWith('W/') && !trimmed.startsWith('w/');
+  }
+
   Future<String?> write(
     String path,
     String body, {
     String? ifMatch,
     bool ifNoneMatch = false,
   }) async {
+    final strongIfMatch = isStrongEtag(ifMatch) ? ifMatch!.trim() : null;
     final headers = <String, String>{
       HttpHeaders.contentTypeHeader: 'application/json; charset=utf-8',
-      if (ifMatch != null && ifMatch.isNotEmpty)
-        HttpHeaders.ifMatchHeader: ifMatch
+      if (strongIfMatch != null)
+        HttpHeaders.ifMatchHeader: strongIfMatch
       else if (ifNoneMatch)
         HttpHeaders.ifNoneMatchHeader: '*',
     };
@@ -188,6 +196,13 @@ class WebDavClient {
       body: body,
       headers: headers,
     );
+    final hasConditionalHeader = strongIfMatch != null || ifNoneMatch;
+    if (hasConditionalHeader &&
+        (response.statusCode == HttpStatus.badRequest ||
+            response.statusCode == HttpStatus.notImplemented)) {
+      await response.drain<void>();
+      return write(path, body);
+    }
     if (response.statusCode == HttpStatus.preconditionFailed) {
       await response.drain<void>();
       throw DavPreconditionFailedException(

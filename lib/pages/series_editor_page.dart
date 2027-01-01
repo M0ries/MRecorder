@@ -1,5 +1,9 @@
+import 'dart:async';
+
 import 'package:flutter/material.dart';
 
+import '../data/bangumi.dart';
+import '../data/series_suggester.dart';
 import '../logic/library_sort.dart';
 import '../model/watch_entry.dart';
 import '../widgets/poster.dart';
@@ -396,6 +400,249 @@ class _SeriesEditorPageState extends State<SeriesEditorPage> {
           ),
         ),
       ),
+    );
+  }
+}
+
+Future<List<WatchEntry>?> showSmartSeriesSuggestionDialog(
+  BuildContext context, {
+  required List<WatchEntry> entries,
+  String bangumiToken = '',
+  Future<List<BangumiRelatedSubject>> Function(int bangumiId)? fetchRelations,
+}) => showDialog<List<WatchEntry>>(
+  context: context,
+  builder: (_) => _SmartSeriesSuggestionDialog(
+    entries: entries,
+    bangumiToken: bangumiToken,
+    fetchRelations: fetchRelations,
+  ),
+);
+
+class _SmartSeriesSuggestionDialog extends StatefulWidget {
+  const _SmartSeriesSuggestionDialog({
+    required this.entries,
+    required this.bangumiToken,
+    this.fetchRelations,
+  });
+
+  final List<WatchEntry> entries;
+  final String bangumiToken;
+  final Future<List<BangumiRelatedSubject>> Function(int bangumiId)?
+  fetchRelations;
+
+  @override
+  State<_SmartSeriesSuggestionDialog> createState() =>
+      _SmartSeriesSuggestionDialogState();
+}
+
+class _SmartSeriesSuggestionDialogState
+    extends State<_SmartSeriesSuggestionDialog> {
+  bool loading = true;
+  int done = 0;
+  int total = 0;
+  List<SeriesSuggestionGroup> groups = const [];
+  final Set<int> selectedIndices = {};
+  final List<TextEditingController> nameControllers = [];
+
+  @override
+  void initState() {
+    super.initState();
+    total = widget.entries
+        .where((e) => !e.deleted && e.bangumiId != null)
+        .map((e) => e.bangumiId!)
+        .toSet()
+        .length;
+    unawaited(_scan());
+  }
+
+  Future<void> _scan() async {
+    final found = await SeriesSuggester(
+      token: widget.bangumiToken,
+      fetchRelations: widget.fetchRelations,
+    ).analyze(
+      widget.entries,
+      onProgress: (d, t) {
+        if (mounted) {
+          setState(() {
+            done = d;
+            total = t;
+          });
+        }
+      },
+    );
+    if (!mounted) return;
+    setState(() {
+      loading = false;
+      groups = found;
+      for (var i = 0; i < found.length; i++) {
+        selectedIndices.add(i);
+        nameControllers.add(TextEditingController(text: found[i].suggestedName));
+      }
+    });
+  }
+
+  @override
+  void dispose() {
+    for (final controller in nameControllers) {
+      controller.dispose();
+    }
+    super.dispose();
+  }
+
+  void _apply() {
+    final updates = <WatchEntry>[];
+    final now = DateTime.now().toUtc();
+    for (final index in selectedIndices.toList()..sort()) {
+      final group = groups[index];
+      final rawName = nameControllers[index].text.trim();
+      final seriesName = rawName.isEmpty ? group.suggestedName : rawName;
+      final seriesId = group.existingSeriesId.isNotEmpty
+          ? group.existingSeriesId
+          : newEntryId();
+      final latest = group.members
+          .map((e) => e.updatedAt)
+          .reduce((a, b) => a.isAfter(b) ? a : b);
+      final updatedAt = now.isAfter(latest)
+          ? now
+          : latest.add(const Duration(milliseconds: 1));
+      for (final member in group.members) {
+        if (member.seriesId == seriesId && member.seriesName == seriesName) {
+          continue;
+        }
+        updates.add(
+          member.copyWith(
+            seriesId: seriesId,
+            seriesName: seriesName,
+            updatedAt: updatedAt,
+          ),
+        );
+      }
+    }
+    Navigator.pop(context, updates);
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final scheme = Theme.of(context).colorScheme;
+    return AlertDialog(
+      title: const Text('智能识别多季与 OVA 系列'),
+      content: SizedBox(
+        width: 540,
+        child: loading
+            ? Padding(
+                padding: const EdgeInsets.symmetric(vertical: 16),
+                child: Column(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    LinearProgressIndicator(
+                      value: total > 0 ? (done / total).clamp(0.0, 1.0) : null,
+                    ),
+                    const SizedBox(height: 14),
+                    Text('正在根据 Bangumi 作品关联分析系列 ($done / $total)…'),
+                  ],
+                ),
+              )
+            : groups.isEmpty
+            ? const Padding(
+                padding: EdgeInsets.symmetric(vertical: 12),
+                child: Text(
+                  '没有发现需要合并的多季、番外或剧场版作品。\n（已归入同一系列的作品会自动跳过；仅识别已关联 Bangumi 的前传、续集、番外篇与总集篇）',
+                ),
+              )
+            : ConstrainedBox(
+                constraints: const BoxConstraints(maxHeight: 460),
+                child: ListView.separated(
+                  shrinkWrap: true,
+                  itemCount: groups.length,
+                  separatorBuilder: (_, _) => const SizedBox(height: 10),
+                  itemBuilder: (context, index) {
+                    final group = groups[index];
+                    final checked = selectedIndices.contains(index);
+                    return Card(
+                      margin: EdgeInsets.zero,
+                      child: Padding(
+                        padding: const EdgeInsets.all(12),
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: [
+                            Row(
+                              children: [
+                                Checkbox(
+                                  value: checked,
+                                  onChanged: (value) => setState(() {
+                                    if (value == true) {
+                                      selectedIndices.add(index);
+                                    } else {
+                                      selectedIndices.remove(index);
+                                    }
+                                  }),
+                                ),
+                                Expanded(
+                                  child: TextField(
+                                    controller: nameControllers[index],
+                                    decoration: InputDecoration(
+                                      isDense: true,
+                                      labelText:
+                                          group.existingSeriesId.isNotEmpty
+                                          ? '并入已有系列（${group.members.length} 部）'
+                                          : '新建系列（${group.members.length} 部）',
+                                    ),
+                                  ),
+                                ),
+                              ],
+                            ),
+                            const SizedBox(height: 10),
+                            Wrap(
+                              spacing: 6,
+                              runSpacing: 6,
+                              children: [
+                                for (final member in group.members)
+                                  Container(
+                                    padding: const EdgeInsets.symmetric(
+                                      horizontal: 9,
+                                      vertical: 5,
+                                    ),
+                                    decoration: BoxDecoration(
+                                      color: scheme.surfaceContainerHighest,
+                                      borderRadius: BorderRadius.circular(8),
+                                    ),
+                                    child: Text(
+                                      [
+                                        member.title,
+                                        if (member.kind == WatchKind.ova)
+                                          'OVA'
+                                        else if (member.kind == WatchKind.movie)
+                                          '剧场版',
+                                        if (member.seriesName.isNotEmpty)
+                                          '原:${member.seriesName}',
+                                      ].join(' · '),
+                                      style: Theme.of(
+                                        context,
+                                      ).textTheme.bodySmall,
+                                    ),
+                                  ),
+                              ],
+                            ),
+                          ],
+                        ),
+                      ),
+                    );
+                  },
+                ),
+              ),
+      ),
+      actions: [
+        TextButton(
+          onPressed: () => Navigator.pop(context),
+          child: Text(loading || groups.isNotEmpty ? '取消' : '关闭'),
+        ),
+        if (!loading && groups.isNotEmpty)
+          FilledButton.icon(
+            onPressed: selectedIndices.isEmpty ? null : _apply,
+            icon: const Icon(Icons.auto_awesome_outlined, size: 18),
+            label: Text('一键归类 (${selectedIndices.length} 组)'),
+          ),
+      ],
     );
   }
 }

@@ -7,11 +7,10 @@ import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:path_provider/path_provider.dart';
 import 'package:share_plus/share_plus.dart';
-import 'package:url_launcher/url_launcher.dart';
 
+import '../../controllers/sync_controller.dart';
+import '../../controllers/update_controller.dart';
 import '../../data/bangumi.dart';
-import '../../data/bangumi_error.dart';
-import '../../data/bangumi_metadata_sync.dart';
 import '../../data/bangumi_personal_sync.dart';
 import '../../data/content_cache.dart';
 import '../../data/dav_password_store.dart';
@@ -20,11 +19,11 @@ import '../../data/journal_store.dart';
 import '../../data/kazumi_import.dart';
 import '../../data/mt_sync.dart';
 import '../../data/update_service.dart';
-import '../../data/webdav.dart';
 import '../../features/statistics.dart';
 import '../../logic/library_sort.dart';
 import '../../model/manual_order.dart';
 import '../../model/watch_entry.dart';
+import '../../widgets/flip_grid_motion.dart';
 import '../../widgets/manual_drop_target.dart';
 import '../../widgets/poster.dart';
 import '../bangumi_search_page.dart';
@@ -35,6 +34,7 @@ import '../settings/settings_view.dart';
 typedef _LibraryViewCacheKey = ({
   int storeRevision,
   bool seriesOnly,
+  bool groupSeries,
   String? openSeriesId,
   WatchStatus? filter,
   String query,
@@ -68,6 +68,7 @@ class HomePage extends StatefulWidget {
 class _HomePageState extends State<HomePage> {
   int page = 0;
   bool seriesOnly = false;
+  bool groupSeries = true;
   String? openSeriesId;
   WatchStatus? filter;
   String query = '';
@@ -89,25 +90,10 @@ class _HomePageState extends State<HomePage> {
   bool sortDescending = true;
   String get manualOrderKey =>
       '${sort.name}:${sortDescending ? 'desc' : 'asc'}';
-  late String mtPassword;
-  UpdateRelease? availableUpdate;
-  bool checkingUpdate = false;
-  bool refreshingBangumi = false;
-  bool connectingBangumiPersonal = false;
-  bool syncingBangumiPersonal = false;
-  final TextEditingController bangumiTokenController = TextEditingController();
-  String bangumiPersonalStatus = '';
-  String bangumiRefreshStatus = '';
-  bool downloadingUpdate = false;
-  int updateReceived = 0;
-  int updateTotal = 0;
-  final Map<String, Future<void>> _passwordWrites = {};
-  final Map<String, String> _syncStatus = {};
-  bool _autoSyncPending = false;
-  bool _autoSyncRunning = false;
-  bool busy = false;
-  bool importing = false;
-  Timer? timer;
+
+  late final SyncController syncController;
+  late final UpdateController updateController;
+  final FlipMotionScope _flipScope = FlipMotionScope();
 
   _LibraryViewCacheKey? _cachedViewKey;
   _LibraryViewData? _cachedViewData;
@@ -115,11 +101,18 @@ class _HomePageState extends State<HomePage> {
   @override
   void initState() {
     super.initState();
+    syncController = SyncController(
+      store: widget.store,
+      passwords: widget.passwords,
+      initialMtPassword: widget.initialMtPassword,
+    );
+    updateController = UpdateController(currentVersion: widget.currentVersion);
+
     librarySearchFocus.addListener(_onLibrarySearchFocus);
     unawaited(_loadLibrarySearchHistory());
-    mtPassword = widget.initialMtPassword;
     final defaultView = widget.store.getString('library.defaultView');
     seriesOnly = defaultView == 'series';
+    groupSeries = widget.store.getString('library.groupSeries') != 'false';
     if (defaultView.startsWith('status:')) {
       final name = defaultView.substring(7);
       for (final status in WatchStatus.values) {
@@ -151,11 +144,8 @@ class _HomePageState extends State<HomePage> {
             : preferredDirection) !=
         'false';
     widget.store.addListener(_refresh);
-    timer = Timer.periodic(const Duration(minutes: 10), (_) {
-      unawaited(_periodicSync());
-    });
     WidgetsBinding.instance.addPostFrameCallback((_) {
-      if (mounted) unawaited(_startupSync());
+      if (mounted) unawaited(syncController.startupSync());
       if (mounted && widget.store.getString('updates.autoCheck') != 'false') {
         unawaited(_checkUpdate(automatic: true));
       }
@@ -164,7 +154,6 @@ class _HomePageState extends State<HomePage> {
 
   @override
   void dispose() {
-    timer?.cancel();
     manualOrderSyncTimer?.cancel();
     dragScrollTimer?.cancel();
     libraryScrollController.dispose();
@@ -173,13 +162,21 @@ class _HomePageState extends State<HomePage> {
     }
     librarySearchController.dispose();
     librarySearchFocus.dispose();
-    bangumiTokenController.dispose();
     widget.store.removeListener(_refresh);
+    syncController.dispose();
+    updateController.dispose();
     super.dispose();
   }
 
   void _refresh() {
     if (mounted) setState(() {});
+  }
+
+  void _showSnack(String message) {
+    if (mounted) {
+      ScaffoldMessenger.of(context)
+          .showSnackBar(SnackBar(content: Text(message)));
+    }
   }
 
   Future<void> _loadLibrarySearchHistory() async {
@@ -213,289 +210,74 @@ class _HomePageState extends State<HomePage> {
     }
   }
 
-  Future<void> _startupSync() async {
-    await _backgroundSync();
-    if (mounted) await _loadBangumiToken();
-    if (mounted && widget.store.getString('bangumi.autoRefresh') != 'false') {
-      unawaited(_refreshBangumiMetadata());
-    }
-  }
-
-  Future<void> _periodicSync() async {
-    await _backgroundSync();
-    if (mounted && widget.store.getString('bangumi.personalAuto') == 'true') {
-      await _syncBangumiPersonal(automatic: true);
-    }
-  }
-
-  Future<void> _loadBangumiToken() async {
-    try {
-      final token = await widget.passwords.readBangumiToken();
-      if (!mounted) return;
-      if (bangumiTokenController.text.isEmpty) {
-        bangumiTokenController.text = token;
-      }
-      if (bangumiTokenController.text == token &&
-          token.isNotEmpty &&
-          widget.store.getString('bangumi.personalAuto') == 'true' &&
-          widget.store.getString('bangumi.personalUsername').isNotEmpty) {
-        unawaited(_syncBangumiPersonal(automatic: true));
-      }
-    } catch (error) {
-      if (mounted) {
-        setState(() => bangumiPersonalStatus = '读取 Bangumi 凭据失败：$error');
-      }
-    }
-  }
-
-  Future<void> _syncBangumiPersonal({bool automatic = false}) async {
-    if (connectingBangumiPersonal || syncingBangumiPersonal) return;
-    if (automatic && widget.store.entries.isEmpty) {
-      if (mounted) {
-        setState(
-          () => bangumiPersonalStatus = '本机记录为空，已暂停 Bangumi 自动同步；请先检查备份，再手动同步',
-        );
-      }
-      return;
-    }
-    if (importing || busy || _autoSyncRunning) {
-      if (!automatic && mounted) {
-        setState(() => bangumiPersonalStatus = '其他同步尚未结束，请稍后重试');
-      }
-      return;
-    }
-    final token = bangumiTokenController.text.trim();
-    if (token.isEmpty) {
-      if (!automatic) {
-        setState(() => bangumiPersonalStatus = '请先填写 Bangumi 访问令牌');
-      }
-      return;
-    }
-    var localWinsFirst = false;
-    setState(() => connectingBangumiPersonal = true);
-    try {
-      final username = await BangumiPersonalClient(token).username();
-      if (!mounted) return;
-      final previousUsername = widget.store.getString(
-        'bangumi.personalUsername',
-      );
-      if (previousUsername.isEmpty || previousUsername != username) {
-        if (automatic) return;
-        final source = await showDialog<bool>(
-          context: context,
-          builder: (dialog) => AlertDialog(
-            title: const Text('首次同步同一部作品'),
-            content: Text(
-              '账号：$username。两边都有同一部作品时，以哪边的观看状态和评分为准？本地独有的记录会在 Bangumi 新建私密收藏，Bangumi 独有的作品会导入 MRecorder。私人笔记和观看日期不会上传。',
-            ),
-            actions: [
-              TextButton(
-                onPressed: () => Navigator.pop(dialog),
-                child: const Text('取消'),
-              ),
-              TextButton(
-                onPressed: () => Navigator.pop(dialog, false),
-                child: const Text('以 Bangumi 为准'),
-              ),
-              FilledButton(
-                onPressed: () => Navigator.pop(dialog, true),
-                child: const Text('以本地为准'),
-              ),
-            ],
+  Future<void> _syncBangumiPersonal() => syncController.syncBangumiPersonal(
+    askFirstSyncLocalWins: (username) async {
+      if (!mounted) return null;
+      return showDialog<bool>(
+        context: context,
+        builder: (dialog) => AlertDialog(
+          title: const Text('首次同步同一部作品'),
+          content: Text(
+            '账号：$username。两边都有同一部作品时，以哪边的观看状态和评分为准？本地独有的记录会在 Bangumi 新建私密收藏，Bangumi 独有的作品会导入 MRecorder。私人笔记和观看日期不会上传。',
           ),
-        );
-        if (source == null || !mounted) return;
-        localWinsFirst = source;
-      }
-    } catch (error) {
-      if (mounted) {
-        setState(
-          () => bangumiPersonalStatus = error is BangumiRequestException
-              ? '$error'
-              : 'Bangumi 登录失败：$error',
-        );
-      }
-      return;
-    } finally {
-      if (mounted) setState(() => connectingBangumiPersonal = false);
-    }
-    if (!mounted) return;
-    if (importing || busy || _autoSyncRunning) {
-      if (!automatic) {
-        setState(() => bangumiPersonalStatus = '其他同步尚未结束，请稍后重试');
-      }
-      return;
-    }
-    setState(() {
-      syncingBangumiPersonal = true;
-      bangumiPersonalStatus = '正在读取 Bangumi 收藏…';
-    });
-    try {
-      await (_passwordWrites['bangumi'] ?? Future<void>.value());
-      var result = await const BangumiPersonalSync().sync(
-        widget.store,
-        token,
-        localWinsFirst: localWinsFirst,
-        allowAccountSwitch: !automatic,
-        onProgress: (done, total) {
-          if (mounted && (done == total || done % 10 == 0)) {
-            setState(() => bangumiPersonalStatus = '同步 Bangumi $done/$total');
-          }
-        },
-      );
-      if (!mounted) return;
-      var importedCount = result.imported;
-      var uploadedCount = result.uploaded;
-      var skippedCount = result.skipped;
-      if (!automatic && result.conflicts > 0) {
-        final choice = await showDialog<BangumiConflictResolution>(
-          context: context,
-          builder: (dialog) => AlertDialog(
-            title: Text('有 ${result.conflicts} 项同步冲突'),
-            content: const Text(
-              '同一项在两边都改过，暂时保留两边原值。可以选择这次由哪边覆盖；已删除记录和无法写入的集数仍会跳过。',
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.pop(dialog),
+              child: const Text('取消'),
             ),
-            actions: [
-              TextButton(
-                onPressed: () => Navigator.pop(dialog),
-                child: const Text('稍后处理'),
-              ),
-              TextButton(
-                onPressed: () => Navigator.pop(
-                  dialog,
-                  BangumiConflictResolution.preferBangumi,
-                ),
-                child: const Text('以 Bangumi 为准'),
-              ),
-              FilledButton(
-                onPressed: () => Navigator.pop(
-                  dialog,
-                  BangumiConflictResolution.preferLocal,
-                ),
-                child: const Text('以本地为准'),
-              ),
-            ],
+            TextButton(
+              onPressed: () => Navigator.pop(dialog, false),
+              child: const Text('以 Bangumi 为准'),
+            ),
+            FilledButton(
+              onPressed: () => Navigator.pop(dialog, true),
+              child: const Text('以本地为准'),
+            ),
+          ],
+        ),
+      );
+    },
+    askConflictResolution: (conflicts) async {
+      if (!mounted) return null;
+      return showDialog<BangumiConflictResolution>(
+        context: context,
+        builder: (dialog) => AlertDialog(
+          title: Text('有 $conflicts 项同步冲突'),
+          content: const Text(
+            '同一项在两边都改过，暂时保留两边原值。可以选择这次由哪边覆盖；已删除记录和无法写入的集数仍会跳过。',
           ),
-        );
-        if (choice != null) {
-          result = await const BangumiPersonalSync().sync(
-            widget.store,
-            token,
-            conflictResolution: choice,
-          );
-          importedCount += result.imported;
-          uploadedCount += result.uploaded;
-          skippedCount += result.skipped;
-        }
-      }
-      if (!mounted) return;
-      setState(
-        () => bangumiPersonalStatus =
-            '已导入或更新 $importedCount 条，上传 $uploadedCount 条，冲突 ${result.conflicts} 项，跳过 $skippedCount 项',
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.pop(dialog),
+              child: const Text('稍后处理'),
+            ),
+            TextButton(
+              onPressed: () => Navigator.pop(
+                dialog,
+                BangumiConflictResolution.preferBangumi,
+              ),
+              child: const Text('以 Bangumi 为准'),
+            ),
+            FilledButton(
+              onPressed: () => Navigator.pop(
+                dialog,
+                BangumiConflictResolution.preferLocal,
+              ),
+              child: const Text('以本地为准'),
+            ),
+          ],
+        ),
       );
-      if (importedCount > 0) unawaited(_backgroundSync());
-    } catch (error) {
-      if (mounted) {
-        setState(() => bangumiPersonalStatus = 'Bangumi 同步失败：$error');
-      }
-    } finally {
-      if (mounted) setState(() => syncingBangumiPersonal = false);
-    }
-  }
-
-  Future<void> _refreshBangumiMetadata({bool force = false}) async {
-    if (refreshingBangumi) return;
-    setState(() {
-      refreshingBangumi = true;
-      bangumiRefreshStatus = '准备检查 Bangumi 资料…';
-    });
-    try {
-      final result =
-          await BangumiMetadataSync(
-            client: BangumiClient(token: bangumiTokenController.text.trim()),
-          ).sync(
-            widget.store,
-            force: force,
-            onProgress: (done, total) {
-              if (mounted) {
-                setState(
-                  () => bangumiRefreshStatus = '检查 Bangumi 资料 $done/$total',
-                );
-              }
-            },
-          );
-      if (!mounted) return;
-      setState(
-        () => bangumiRefreshStatus =
-            '已检查 ${result.checked} 部，更新 ${result.updated} 部${result.failed == 0 ? '' : '，失败 ${result.failed} 部'}',
-      );
-      if (result.updated > 0) unawaited(_backgroundSync());
-    } catch (error) {
-      if (mounted) setState(() => bangumiRefreshStatus = 'Bangumi 刷新失败：$error');
-    } finally {
-      if (mounted) setState(() => refreshingBangumi = false);
-    }
-  }
-
-  void _updatePassword(String account, String value) {
-    setState(() {
-      mtPassword = value;
-    });
-    _saveSecret(account, () => widget.passwords.write(account, value));
-  }
-
-  void _saveSecret(String key, Future<void> Function() write) {
-    final previous = _passwordWrites[key] ?? Future<void>.value();
-    final next = previous.catchError((Object _) {}).then((_) => write());
-    _passwordWrites[key] = next;
-    unawaited(
-      next.catchError((Object error) {
-        if (mounted) {
-          ScaffoldMessenger.of(context)
-              .showSnackBar(SnackBar(content: Text('凭据保存失败：$error')));
-        }
-      }),
-    );
-  }
-
-  Future<void> _openReleasePage([Uri? page]) async {
-    final url = page ?? Uri.parse(mRecorderReleasesUrl);
-    try {
-      if (!await launchUrl(url, mode: LaunchMode.externalApplication)) {
-        throw StateError('无法打开浏览器');
-      }
-    } catch (error) {
-      if (mounted) {
-        ScaffoldMessenger.of(context)
-            .showSnackBar(SnackBar(content: Text('打开 GitHub 失败：$error')));
-      }
-    }
-  }
+    },
+  );
 
   Future<void> _checkUpdate({bool automatic = false}) async {
-    if (checkingUpdate || downloadingUpdate) return;
-    setState(() => checkingUpdate = true);
-    try {
-      final release = await UpdateService().checkLatest(
-        currentVersion: widget.currentVersion,
-      );
-      if (!mounted) return;
-      setState(() => availableUpdate = release);
-      if (release == null) {
-        if (!automatic) {
-          ScaffoldMessenger.of(context)
-              .showSnackBar(const SnackBar(content: Text('当前已经是最新版本')));
-        }
-      } else {
-        await _showUpdateDialog(release);
-      }
-    } catch (error) {
-      if (mounted && !automatic) {
-        ScaffoldMessenger.of(context)
-            .showSnackBar(SnackBar(content: Text('$error')));
-      }
-    } finally {
-      if (mounted) setState(() => checkingUpdate = false);
+    final release = await updateController.checkUpdate(
+      automatic: automatic,
+      onMessage: _showSnack,
+    );
+    if (release != null && mounted) {
+      await _showUpdateDialog(release);
     }
   }
 
@@ -543,171 +325,26 @@ class _HomePageState extends State<HomePage> {
       ),
     );
     if (!mounted) return;
-    if (action == 'github') await _openReleasePage(release.page);
-    if (action == 'download' && asset != null) {
-      await _downloadAndOpen(release, asset);
+    if (action == 'github') {
+      await updateController.openReleasePage(release.page, _showSnack);
     }
-  }
-
-  Future<void> _downloadAndOpen(
-    UpdateRelease release,
-    ReleaseAsset asset,
-  ) async {
-    if (downloadingUpdate) return;
-    setState(() {
-      downloadingUpdate = true;
-      updateReceived = 0;
-      updateTotal = asset.size;
-    });
-    try {
-      final file = await UpdateService().downloadAsset(
+    if (action == 'download' && asset != null) {
+      await updateController.downloadAndOpen(
         release,
         asset,
-        onProgress: (received, total) {
-          if (mounted) {
-            setState(() {
-              updateReceived = received;
-              updateTotal = total;
-            });
-          }
-        },
-      );
-      if (!mounted) return;
-      if (!await launchUrl(
-        Uri.file(file.path),
-        mode: LaunchMode.externalApplication,
-      )) {
-        throw StateError('无法打开安装包');
-      }
-      if (mounted) {
-        ScaffoldMessenger.of(context)
-            .showSnackBar(const SnackBar(content: Text('已打开安装包，请按系统提示完成更新')));
-      }
-    } catch (error) {
-      if (mounted) {
-        ScaffoldMessenger.of(context)
-            .showSnackBar(SnackBar(content: Text('更新失败：$error')));
-      }
-    } finally {
-      if (mounted) setState(() => downloadingUpdate = false);
-    }
-  }
-
-  Future<DavCredentials> _credentialsFor(String prefix) async {
-    var password = mtPassword;
-    if (password.isEmpty) {
-      password = await widget.passwords.read(prefix);
-      if (mounted) {
-        setState(() {
-          mtPassword = password;
-        });
-      }
-    }
-    return DavCredentials(
-      widget.store.getString('$prefix.url'),
-      widget.store.getString('$prefix.user'),
-      password,
-    );
-  }
-
-  Future<void> _backgroundSync() async {
-    _autoSyncPending = true;
-    if (_autoSyncRunning || busy || importing) return;
-    _autoSyncRunning = true;
-    try {
-      while (_autoSyncPending && mounted && !busy && !importing) {
-        _autoSyncPending = false;
-        await _syncOnce();
-      }
-    } finally {
-      _autoSyncRunning = false;
-      if (_autoSyncPending && mounted && !busy && !importing) {
-        unawaited(_backgroundSync());
-      }
-    }
-  }
-
-  Future<void> _syncOnce() async {
-    if (busy) {
-      _autoSyncPending = true;
-      return;
-    }
-    if (widget.store.getString('mt.url').isNotEmpty &&
-        widget.store.getString('mt.autoSync') != 'false') {
-      await _run(
-        () async => const MtSyncService().sync(
-          widget.store,
-          await _credentialsFor('mt'),
-          onProgress: (phase, done, total) {
-            if (mounted) {
-              setState(
-                () => _syncStatus['mt'] = total > 0
-                    ? '$phase $done/$total'
-                    : phase,
-              );
-            }
-          },
-        ),
-        quiet: true,
-        syncKey: 'mt',
+        onMessage: _showSnack,
       );
     }
   }
 
-  Future<T?> _run<T>(
-    Future<T> Function() task, {
-    bool quiet = false,
-    String? syncKey,
-  }) async {
-    if (busy) return null;
-    setState(() => busy = true);
-    try {
-      final result = await task();
-      if (mounted && syncKey != null) {
-        setState(
-          () => _syncStatus[syncKey] = result is MtSyncResult
-              ? '同步成功：下载 ${result.downloaded} 条，上传 ${result.uploaded} 条'
-              : '导入成功：$result 条记录',
-        );
-      }
-      if (mounted && !quiet) {
-        ScaffoldMessenger.of(context).showSnackBar(
-          SnackBar(
-            content: Text(
-              result is MtSyncResult
-                  ? '同步完成：下载 ${result.downloaded} 条，上传 ${result.uploaded} 条'
-                  : '已导入 $result 条记录',
-            ),
-          ),
-        );
-      }
-      return result;
-    } catch (e) {
-      if (mounted && syncKey != null) {
-        setState(() => _syncStatus[syncKey] = '失败：$e');
-      }
-      if (mounted && !quiet) {
-        ScaffoldMessenger.of(context)
-            .showSnackBar(SnackBar(content: Text('$e')));
-      }
-      return null;
-    } finally {
-      if (mounted) {
-        setState(() => busy = false);
-        if (_autoSyncPending && !_autoSyncRunning) {
-          unawaited(_backgroundSync());
-        }
-      }
-    }
-  }
-
-  Future<void> _edit([WatchEntry? entry]) async {
+  Future<void> _edit([WatchEntry? entry, Object? heroTag]) async {
     final result = await Navigator.push<WatchEntry>(
       context,
       MaterialPageRoute(
         builder: (_) => EntryEditor(
           entry: entry,
-          bangumiToken: bangumiTokenController.text.trim(),
+          bangumiToken: syncController.bangumiToken,
+          heroTag: heroTag,
           seriesOptions: {
             for (final item in widget.store.entries)
               if (item.seriesId.isNotEmpty) item.seriesId: item.seriesName,
@@ -721,46 +358,32 @@ class _HomePageState extends State<HomePage> {
   }
 
   Future<void> _applyEntry(WatchEntry result, {WatchEntry? original}) async {
-    await widget.store.put(result);
+    final saveFuture = widget.store.put(result);
     if (result.deleted && mounted) {
       ScaffoldMessenger.of(context).showSnackBar(
         SnackBar(
+          duration: const Duration(seconds: 5),
           content: Text('已删除「${result.title}」'),
           action: SnackBarAction(
             label: '撤销',
             onPressed: () async {
               if (original == null) return;
               await widget.store.put(original.copyWith(deleted: false));
-              unawaited(_backgroundSync());
+              unawaited(syncController.backgroundSync());
             },
           ),
         ),
       );
     }
-    await _backgroundSync();
+    await saveFuture;
+    if (!result.deleted && (result.bangumiId ?? original?.bangumiId) != null) {
+      syncController.scheduleBangumiPersonalSync();
+    }
+    await syncController.backgroundSync();
   }
 
   Future<void> _deleteEntry(WatchEntry entry) async {
-    final confirmed = await showDialog<bool>(
-      context: context,
-      builder: (context) => AlertDialog(
-        title: const Text('删除这条记录？'),
-        content: Text('「${entry.title}」的删除会同步到其他 MRecorder 设备。'),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.pop(context, false),
-            child: const Text('取消'),
-          ),
-          TextButton(
-            onPressed: () => Navigator.pop(context, true),
-            child: const Text('删除'),
-          ),
-        ],
-      ),
-    );
-    if (confirmed == true && mounted) {
-      await _applyEntry(entry.copyWith(deleted: true), original: entry);
-    }
+    await _applyEntry(entry.copyWith(deleted: true), original: entry);
   }
 
   List<WatchEntry> get _selectedEntries => widget.store.entries
@@ -791,10 +414,7 @@ class _HomePageState extends State<HomePage> {
         originals.map((entry) => change(entry, updatedAt)),
       );
     } catch (error) {
-      if (mounted) {
-        ScaffoldMessenger.of(context)
-            .showSnackBar(SnackBar(content: Text('批量操作失败：$error')));
-      }
+      _showSnack('批量操作失败：$error');
       return;
     }
     if (!mounted) return;
@@ -826,19 +446,19 @@ class _HomePageState extends State<HomePage> {
                         ),
                       ),
                     );
-                    unawaited(_backgroundSync());
+                    unawaited(syncController.backgroundSync());
                   } catch (error) {
-                    if (mounted) {
-                      ScaffoldMessenger.of(context)
-                          .showSnackBar(SnackBar(content: Text('撤销失败：$error')));
-                    }
+                    _showSnack('撤销失败：$error');
                   }
                 },
               )
             : null,
       ),
     );
-    await _backgroundSync();
+    if (!deleting && originals.any((entry) => entry.bangumiId != null)) {
+      syncController.scheduleBangumiPersonalSync();
+    }
+    await syncController.backgroundSync();
   }
 
   Future<void> _deleteSelected() async {
@@ -872,8 +492,7 @@ class _HomePageState extends State<HomePage> {
   Future<void> _deleteAllRecords() async {
     final originals = widget.store.entries;
     if (originals.isEmpty) {
-      ScaffoldMessenger.of(context)
-          .showSnackBar(const SnackBar(content: Text('没有可删除的记录')));
+      _showSnack('没有可删除的记录');
       return;
     }
     var backupCreated = false;
@@ -949,8 +568,7 @@ class _HomePageState extends State<HomePage> {
     final current = widget.store.entries;
     if (current.length != originals.length ||
         !current.every((entry) => originals.any((old) => old.id == entry.id))) {
-      ScaffoldMessenger.of(context)
-          .showSnackBar(const SnackBar(content: Text('记录已发生变化，请重新确认删除数量')));
+      _showSnack('记录已发生变化，请重新确认删除数量');
       return;
     }
     final now = DateTime.now().toUtc();
@@ -967,10 +585,7 @@ class _HomePageState extends State<HomePage> {
         ),
       );
     } catch (error) {
-      if (mounted) {
-        ScaffoldMessenger.of(context)
-            .showSnackBar(SnackBar(content: Text('删除全部失败：$error')));
-      }
+      _showSnack('删除全部失败：$error');
       return;
     }
     if (!mounted) return;
@@ -978,10 +593,8 @@ class _HomePageState extends State<HomePage> {
       selectedIds.clear();
       selecting = false;
     });
-    ScaffoldMessenger.of(context).showSnackBar(
-      SnackBar(content: Text('已删除 ${originals.length} 条记录。可通过“从备份恢复”找回。')),
-    );
-    await _backgroundSync();
+    _showSnack('已删除 ${originals.length} 条记录。可通过“从备份恢复”找回。');
+    await syncController.backgroundSync();
   }
 
   Future<bool> _exportRecords({Iterable<WatchEntry>? selection}) async {
@@ -1020,11 +633,7 @@ class _HomePageState extends State<HomePage> {
         );
         if (result.status == ShareResultStatus.dismissed) return false;
         if (result.status == ShareResultStatus.unavailable) {
-          if (mounted) {
-            ScaffoldMessenger.of(context).showSnackBar(
-              const SnackBar(content: Text('无法确认备份是否保存，请在“文件”中检查')),
-            );
-          }
+          _showSnack('无法确认备份是否保存，请在“文件”中检查');
           return false;
         }
       } else {
@@ -1039,23 +648,14 @@ class _HomePageState extends State<HomePage> {
           name: name,
         ).saveTo(location.path);
       }
-      if (mounted) {
-        ScaffoldMessenger.of(context).showSnackBar(
-          SnackBar(
-            content: Text(
-              Platform.isIOS
-                  ? '已分享 ${records.length} 条记录；选择“存储到文件”后可在“文件”中查看'
-                  : '已导出 ${records.length} 条记录',
-            ),
-          ),
-        );
-      }
+      _showSnack(
+        Platform.isIOS
+            ? '已分享 ${records.length} 条记录；选择“存储到文件”后可在“文件”中查看'
+            : '已导出 ${records.length} 条记录',
+      );
       return true;
     } catch (error) {
-      if (mounted) {
-        ScaffoldMessenger.of(context)
-            .showSnackBar(SnackBar(content: Text('导出失败：$error')));
-      }
+      _showSnack('导出失败：$error');
       return false;
     }
   }
@@ -1067,15 +667,10 @@ class _HomePageState extends State<HomePage> {
       imageCache.clearLiveImages();
       if (mounted) {
         setState(() => librarySearchHistory = []);
-        ScaffoldMessenger.of(context).showSnackBar(
-          const SnackBar(content: Text('已清除封面、Bangumi 内容与搜索历史，追番记录仍保留')),
-        );
+        _showSnack('已清除封面、Bangumi 内容与搜索历史，追番记录仍保留');
       }
     } catch (error) {
-      if (mounted) {
-        ScaffoldMessenger.of(context)
-            .showSnackBar(SnackBar(content: Text('清除缓存失败：$error')));
-      }
+      _showSnack('清除缓存失败：$error');
     }
   }
 
@@ -1083,8 +678,11 @@ class _HomePageState extends State<HomePage> {
     bool restoreDeleted = false,
     bool replaceAll = false,
   }) async {
-    if (importing || (replaceAll && (busy || _autoSyncRunning))) return;
-    setState(() => importing = true);
+    if (syncController.importing ||
+        (replaceAll && (syncController.busy || syncController.autoSyncRunning))) {
+      return;
+    }
+    syncController.setImporting(true);
     try {
       final file = await openFile(
         acceptedTypeGroups: const [importFileTypeGroup],
@@ -1142,7 +740,7 @@ class _HomePageState extends State<HomePage> {
             widget.store.getString('mt.autoSync') != 'false') {
           await const MtSyncService().sync(
             widget.store,
-            await _credentialsFor('mt'),
+            await syncController.credentialsFor('mt'),
           );
         }
         final imported = await const ExternalImportService().importMtJson(
@@ -1167,21 +765,15 @@ class _HomePageState extends State<HomePage> {
         return imported;
       }, replaced: replaceAll);
     } catch (e) {
-      if (mounted) {
-        ScaffoldMessenger.of(context)
-            .showSnackBar(SnackBar(content: Text('无法打开文件：$e')));
-      }
+      _showSnack('无法打开文件：$e');
     } finally {
-      if (mounted) {
-        setState(() => importing = false);
-        if (_autoSyncPending) unawaited(_backgroundSync());
-      }
+      syncController.setImporting(false);
     }
   }
 
   Future<void> _importKazumiFiles() async {
-    if (importing) return;
-    setState(() => importing = true);
+    if (syncController.importing) return;
+    syncController.setImporting(true);
     try {
       final files = await openFiles(
         acceptedTypeGroups: const [importFileTypeGroup],
@@ -1211,15 +803,9 @@ class _HomePageState extends State<HomePage> {
         );
       });
     } catch (e) {
-      if (mounted) {
-        ScaffoldMessenger.of(context)
-            .showSnackBar(SnackBar(content: Text('无法打开文件：$e')));
-      }
+      _showSnack('无法打开文件：$e');
     } finally {
-      if (mounted) {
-        setState(() => importing = false);
-        if (_autoSyncPending) unawaited(_backgroundSync());
-      }
+      syncController.setImporting(false);
     }
   }
 
@@ -1230,18 +816,11 @@ class _HomePageState extends State<HomePage> {
     try {
       final count = await task();
       if (mounted) {
-        ScaffoldMessenger.of(context).showSnackBar(
-          SnackBar(
-            content: Text(replaced ? '已替换为 $count 条记录' : '已导入 $count 条记录'),
-          ),
-        );
-        unawaited(_backgroundSync());
+        _showSnack(replaced ? '已替换为 $count 条记录' : '已导入 $count 条记录');
+        unawaited(syncController.backgroundSync());
       }
     } catch (error) {
-      if (mounted) {
-        ScaffoldMessenger.of(context)
-            .showSnackBar(SnackBar(content: Text('导入失败：$error')));
-      }
+      _showSnack('导入失败：$error');
     }
   }
 
@@ -1271,6 +850,12 @@ class _HomePageState extends State<HomePage> {
                 title: const Text('添加系列'),
                 onTap: () => Navigator.pop(context, 'series'),
               ),
+              ListTile(
+                leading: const Icon(Icons.auto_awesome_outlined),
+                title: const Text('智能识别系列'),
+                subtitle: const Text('按 Bangumi 前传、续集与 OVA 自动归组'),
+                onTap: () => Navigator.pop(context, 'smart-series'),
+              ),
             ],
           ),
         ),
@@ -1279,13 +864,14 @@ class _HomePageState extends State<HomePage> {
     if (!mounted) return;
     if (choice == 'manual') await _edit();
     if (choice == 'series') await _editSeries();
+    if (choice == 'smart-series') await _suggestSeries();
     if (choice == 'search') {
       if (!mounted) return;
       final subject = await Navigator.push<BangumiSubject>(
         context,
         MaterialPageRoute(
           builder: (_) =>
-              BangumiSearchPage(token: bangumiTokenController.text.trim()),
+              BangumiSearchPage(token: syncController.bangumiToken),
         ),
       );
       if (subject == null || !mounted) return;
@@ -1341,6 +927,11 @@ class _HomePageState extends State<HomePage> {
                 : WatchKind.anime,
             status: WatchStatus.planned,
             episodeCount: subject.episodeCount,
+            bangumiTags: subject.tags,
+            bangumiStudios: subject.studios,
+            airDate: subject.airDate,
+            bangumiScore: subject.score,
+            bangumiRank: subject.rank,
             updatedAt: DateTime.now().toUtc(),
           ),
         );
@@ -1353,12 +944,21 @@ class _HomePageState extends State<HomePage> {
     final wide = MediaQuery.sizeOf(context).width >= 760;
     final body = switch (page) {
       0 => _library(),
-      1 => StatisticsPage(
-        entries: widget.store.entries,
-        onOpen: (entry) => unawaited(_edit(entry)),
+      1 => ListenableBuilder(
+        listenable: syncController,
+        builder: (context, _) => StatisticsPage(
+          entries: widget.store.entries,
+          onOpen: (entry) => unawaited(_edit(entry)),
+          refreshingBangumiMetadata: syncController.refreshingBangumi,
+          onRefreshBangumiMetadata: () => unawaited(
+            syncController.refreshBangumiMetadata(onlyMissingMetadata: true),
+          ),
+        ),
       ),
       _ => SettingsView(
         store: widget.store,
+        syncController: syncController,
+        updateController: updateController,
         currentVersion: widget.currentVersion,
         sort: sort,
         onDefaultViewChanged: (value) {
@@ -1373,37 +973,30 @@ class _HomePageState extends State<HomePage> {
           unawaited(widget.store.setString('library.defaultView', value));
         },
         onDefaultSortChanged: (value) {
+          _flipScope.captureBeforeReorder();
           setState(() => sort = LibrarySort.values.byName(value));
           unawaited(widget.store.setString('library.defaultSort', value));
         },
         onDefaultDescendingChanged: (value) {
+          _flipScope.captureBeforeReorder();
           setState(() => sortDescending = value == 'true');
           unawaited(widget.store.setString('library.defaultDescending', value));
         },
-        onOrdersCleared: () => unawaited(_backgroundSync()),
-        availableUpdate: availableUpdate,
-        checkingUpdate: checkingUpdate,
-        downloadingUpdate: downloadingUpdate,
-        updateReceived: updateReceived,
-        updateTotal: updateTotal,
+        onOrdersCleared: () => unawaited(syncController.backgroundSync()),
         onCheckUpdate: _checkUpdate,
-        onOpenReleasePage: _openReleasePage,
-        onDownloadUpdate: _downloadAndOpen,
-        refreshingBangumi: refreshingBangumi,
-        bangumiRefreshStatus: bangumiRefreshStatus,
-        onRefreshBangumi: () => _refreshBangumiMetadata(force: true),
-        bangumiTokenController: bangumiTokenController,
-        onBangumiTokenChanged: (value) => _saveSecret(
-          'bangumi',
-          () => widget.passwords.writeBangumiToken(value.trim()),
+        onOpenReleasePage: () =>
+            updateController.openReleasePage(null, _showSnack),
+        onDownloadUpdate: (release, asset) => updateController.downloadAndOpen(
+          release,
+          asset,
+          onMessage: _showSnack,
         ),
-        connectingBangumiPersonal: connectingBangumiPersonal,
-        syncingBangumiPersonal: syncingBangumiPersonal,
-        bangumiPersonalStatus: bangumiPersonalStatus,
+        onRefreshBangumi: () =>
+            syncController.refreshBangumiMetadata(force: true),
+        onBangumiTokenChanged: (value) =>
+            syncController.updateBangumiToken(value, onError: _showSnack),
         onSyncBangumiPersonal: _syncBangumiPersonal,
-        importing: importing,
-        busy: busy,
-        autoSyncRunning: _autoSyncRunning,
+        onSuggestSeries: _suggestSeries,
         onImportMt: _importMtFile,
         onRestoreMt: () => _importMtFile(restoreDeleted: true),
         onReplaceAllMt: () => _importMtFile(replaceAll: true),
@@ -1411,27 +1004,20 @@ class _HomePageState extends State<HomePage> {
         onExportRecords: () => unawaited(_exportRecords()),
         onClearCache: _clearContentCache,
         onDeleteAllRecords: _deleteAllRecords,
-        mtPassword: mtPassword,
-        onMtPasswordChanged: (v) => _updatePassword('mt', v),
-        onSyncMt: () => _run(
-          () async => const MtSyncService().sync(
-            widget.store,
-            await _credentialsFor('mt'),
-            onProgress: (phase, done, total) {
-              if (mounted) {
-                setState(
-                  () => _syncStatus['mt'] = total > 0
-                      ? '$phase $done/$total'
-                      : phase,
-                );
-              }
-            },
-          ),
-          syncKey: 'mt',
-        ),
-        mtSyncStatus: _syncStatus['mt'],
+        onMtPasswordChanged: (v) =>
+            syncController.updatePassword('mt', v, onError: _showSnack),
+        onSyncMt: () =>
+            unawaited(syncController.syncMtNow(onMessage: _showSnack)),
       ),
     };
+    Widget settingsIcon(bool selected) => ListenableBuilder(
+      listenable: syncController,
+      builder: (context, _) => Badge(
+        key: const ValueKey('settings-sync-error-badge'),
+        isLabelVisible: syncController.hasUnreadSyncError,
+        child: Icon(selected ? Icons.settings : Icons.settings_outlined),
+      ),
+    );
     return Listener(
       behavior: HitTestBehavior.translucent,
       onPointerMove: (event) {
@@ -1446,15 +1032,19 @@ class _HomePageState extends State<HomePage> {
             style: TextStyle(fontWeight: FontWeight.w700),
           ),
           actions: [
-            if (busy)
-              const Padding(
-                padding: EdgeInsets.only(right: 20),
-                child: SizedBox(
-                  width: 20,
-                  height: 20,
-                  child: CircularProgressIndicator(strokeWidth: 2),
-                ),
-              ),
+            ListenableBuilder(
+              listenable: syncController,
+              builder: (context, _) => syncController.busy
+                  ? const Padding(
+                      padding: EdgeInsets.only(right: 20),
+                      child: SizedBox(
+                        width: 20,
+                        height: 20,
+                        child: CircularProgressIndicator(strokeWidth: 2),
+                      ),
+                    )
+                  : const SizedBox.shrink(),
+            ),
           ],
         ),
         body: Row(
@@ -1464,21 +1054,21 @@ class _HomePageState extends State<HomePage> {
                 selectedIndex: page,
                 onDestinationSelected: _selectPage,
                 labelType: NavigationRailLabelType.all,
-                destinations: const [
-                  NavigationRailDestination(
+                destinations: [
+                  const NavigationRailDestination(
                     icon: Icon(Icons.collections_bookmark_outlined),
                     selectedIcon: Icon(Icons.collections_bookmark),
                     label: Text('记录'),
                   ),
-                  NavigationRailDestination(
+                  const NavigationRailDestination(
                     icon: Icon(Icons.bar_chart_outlined),
                     selectedIcon: Icon(Icons.bar_chart),
                     label: Text('统计'),
                   ),
                   NavigationRailDestination(
-                    icon: Icon(Icons.settings_outlined),
-                    selectedIcon: Icon(Icons.settings),
-                    label: Text('设置'),
+                    icon: settingsIcon(false),
+                    selectedIcon: settingsIcon(true),
+                    label: const Text('设置'),
                   ),
                 ],
               ),
@@ -1490,17 +1080,17 @@ class _HomePageState extends State<HomePage> {
             : NavigationBar(
                 selectedIndex: page,
                 onDestinationSelected: _selectPage,
-                destinations: const [
-                  NavigationDestination(
+                destinations: [
+                  const NavigationDestination(
                     icon: Icon(Icons.collections_bookmark_outlined),
                     label: '记录',
                   ),
-                  NavigationDestination(
+                  const NavigationDestination(
                     icon: Icon(Icons.bar_chart_outlined),
                     label: '统计',
                   ),
                   NavigationDestination(
-                    icon: Icon(Icons.settings_outlined),
+                    icon: settingsIcon(page == 2),
                     label: '设置',
                   ),
                 ],
@@ -1518,7 +1108,9 @@ class _HomePageState extends State<HomePage> {
 
   void _selectPage(int value) {
     setState(() => page = value);
-    if (value < 2) {
+    if (value == 2) {
+      syncController.clearUnreadSyncError();
+    } else if (value < 2) {
       unawaited(widget.store.setString('appearance.lastPage', '$value'));
     }
   }
@@ -1550,7 +1142,7 @@ class _HomePageState extends State<HomePage> {
       selecting = false;
       selectedIds.clear();
     });
-    unawaited(_backgroundSync());
+    unawaited(syncController.backgroundSync());
   }
 
   Future<void> _chooseSeries(List<WatchEntry> target) async {
@@ -1582,6 +1174,23 @@ class _HomePageState extends State<HomePage> {
 
   Future<void> _renameSeries(String id, String name) async {
     await _editSeries(id: id, name: name);
+  }
+
+  Future<void> _suggestSeries() async {
+    final updates = await showSmartSeriesSuggestionDialog(
+      context,
+      entries: widget.store.entries,
+      bangumiToken: syncController.bangumiToken,
+    );
+    if (updates == null || updates.isEmpty || !mounted) return;
+    await widget.store.putAll(updates);
+    final groupCount = updates
+        .map((entry) => entry.seriesId)
+        .where((id) => id.isNotEmpty)
+        .toSet()
+        .length;
+    _showSnack('已智能整理 $groupCount 个系列（更新 ${updates.length} 部作品）');
+    unawaited(syncController.backgroundSync());
   }
 
   Future<void> _editSeries({String? id, String name = ''}) async {
@@ -1625,7 +1234,7 @@ class _HomePageState extends State<HomePage> {
         );
       }),
     );
-    unawaited(_backgroundSync());
+    unawaited(syncController.backgroundSync());
   }
 
   Future<void> _ungroupSeries(String id) async {
@@ -1803,10 +1412,7 @@ class _HomePageState extends State<HomePage> {
         pinWatching: sort == LibrarySort.lastWatch,
       );
       if (nextItems == null && source != targetItemKey) {
-        if (mounted) {
-          ScaffoldMessenger.of(context)
-              .showSnackBar(const SnackBar(content: Text('在看作品需要保持在前面')));
-        }
+        _showSnack('在看作品需要保持在前面');
         return;
       }
     }
@@ -1830,10 +1436,7 @@ class _HomePageState extends State<HomePage> {
         pinWatching: sort == LibrarySort.lastWatch,
       )?.map((key) => key.substring(2)).toList();
       if (nextEntries == null && sourceEntry.id != targetId) {
-        if (mounted) {
-          ScaffoldMessenger.of(context)
-              .showSnackBar(const SnackBar(content: Text('在看作品需要保持在前面')));
-        }
+        _showSnack('在看作品需要保持在前面');
         return;
       }
     } else if (sourceGroup != null) {
@@ -1863,7 +1466,7 @@ class _HomePageState extends State<HomePage> {
     manualOrderSyncTimer?.cancel();
     manualOrderSyncTimer = Timer(
       const Duration(seconds: 2),
-      () => unawaited(_backgroundSync()),
+      () => unawaited(syncController.backgroundSync()),
     );
   }
 
@@ -1879,6 +1482,7 @@ class _HomePageState extends State<HomePage> {
     final key = (
       storeRevision: widget.store.revision,
       seriesOnly: seriesOnly,
+      groupSeries: groupSeries,
       openSeriesId: openSeriesId,
       filter: filter,
       query: query,
@@ -1896,16 +1500,18 @@ class _HomePageState extends State<HomePage> {
       }
     }
     final lowerQuery = query.toLowerCase();
+    bool matchesSearch(WatchEntry e) =>
+        lowerQuery.isEmpty ||
+        '${e.title} ${e.originalTitle} ${e.seriesName} ${e.notes} ${e.bangumiComment} ${e.bangumiTags.join(' ')} ${e.bangumiStudios.join(' ')}'
+            .toLowerCase()
+            .contains(lowerQuery);
     var entries = storeEntries
         .where(
           (e) =>
               (openSeriesId != null
                   ? e.seriesId == openSeriesId
                   : seriesOnly || filter == null || e.status == filter) &&
-              (lowerQuery.isEmpty ||
-                  '${e.title} ${e.originalTitle} ${e.seriesName} ${e.notes} ${e.bangumiComment}'
-                      .toLowerCase()
-                      .contains(lowerQuery)),
+              matchesSearch(e),
         )
         .toList();
     entries.sort((a, b) => compareEntries(a, b, sort, sortDescending));
@@ -1918,23 +1524,34 @@ class _HomePageState extends State<HomePage> {
       );
     }
     final showingSeries = seriesOnly && openSeriesId == null;
-    final showingAll = !seriesOnly && filter == null && openSeriesId == null;
+    final useGroupedCards =
+        openSeriesId == null && (showingSeries || groupSeries);
     final seriesItems = allSeries.values
-        .where(
-          (members) =>
-              lowerQuery.isEmpty ||
-              members.first.seriesName.toLowerCase().contains(lowerQuery) ||
-              members.any(
-                (entry) => entry.title.toLowerCase().contains(lowerQuery),
-              ),
-        )
+        .where((members) {
+          final statusOk =
+              showingSeries ||
+              filter == null ||
+              members.any((entry) => entry.status == filter);
+          if (!statusOk) return false;
+          if (lowerQuery.isEmpty) return true;
+          if (members.first.seriesName.toLowerCase().contains(lowerQuery)) {
+            return true;
+          }
+          return members.any(
+            (entry) =>
+                (showingSeries || filter == null || entry.status == filter) &&
+                matchesSearch(entry),
+          );
+        })
         .toList();
     var displayItems = <Object>[
-      if (showingSeries || showingAll) ...seriesItems,
+      if (useGroupedCards) ...seriesItems,
       if (!showingSeries)
-        ...entries.where((entry) => !showingAll || entry.seriesId.isEmpty),
+        ...entries.where(
+          (entry) => !useGroupedCards || entry.seriesId.isEmpty,
+        ),
     ];
-    if (showingAll || showingSeries) {
+    if (useGroupedCards) {
       displayItems.sort(
         (a, b) => compareLibraryItems(a, b, sort, sortDescending),
       );
@@ -1942,7 +1559,7 @@ class _HomePageState extends State<HomePage> {
     if (canArrangeLibrarySort(sort) &&
         manualOrder != null &&
         openSeriesId == null &&
-        (showingAll || showingSeries)) {
+        useGroupedCards) {
       displayItems = applyManualOrder(
         displayItems,
         manualOrder.itemKeys,
@@ -1995,8 +1612,12 @@ class _HomePageState extends State<HomePage> {
                           : showingSeries
                           ? '${seriesItems.length} 个系列'
                           : showingAll
-                          ? '${widget.store.entries.length} 部作品 · ${allSeries.length} 个系列'
-                          : '${entries.length} 部作品',
+                          ? (groupSeries
+                                ? '${widget.store.entries.length} 部作品 · ${allSeries.length} 个系列'
+                                : '${widget.store.entries.length} 部作品')
+                          : (groupSeries && seriesItems.isNotEmpty
+                                ? '${entries.length} 部作品 · ${seriesItems.length} 个系列'
+                                : '${entries.length} 部作品'),
                       style: Theme.of(context).textTheme.titleLarge
                           ?.copyWith(fontWeight: FontWeight.bold),
                     ),
@@ -2053,11 +1674,40 @@ class _HomePageState extends State<HomePage> {
                           });
                         },
                       ),
+                    if (openSeriesId == null && showingSeries)
+                      IconButton(
+                        tooltip: '智能识别多季与 OVA 系列',
+                        icon: const Icon(Icons.auto_awesome_outlined),
+                        onPressed: _suggestSeries,
+                      ),
+                    if (openSeriesId == null &&
+                        !seriesOnly &&
+                        allSeries.isNotEmpty)
+                      IconButton(
+                        tooltip: groupSeries
+                            ? '当前：按系列合并，点击展开为单部作品'
+                            : '当前：展开单部作品，点击按系列合并',
+                        icon: Icon(
+                          groupSeries
+                              ? Icons.folder_copy_outlined
+                              : Icons.grid_view_outlined,
+                        ),
+                        onPressed: () {
+                          setState(() => groupSeries = !groupSeries);
+                          unawaited(
+                            widget.store.setString(
+                              'library.groupSeries',
+                              groupSeries.toString(),
+                            ),
+                          );
+                        },
+                      ),
                     PopupMenuButton<LibrarySort>(
                       tooltip: '按时间排序',
                       icon: const Icon(Icons.sort),
                       initialValue: sort,
                       onSelected: (value) {
+                        _flipScope.captureBeforeReorder();
                         setState(() {
                           sort = value;
                           if (value == LibrarySort.history) {
@@ -2092,6 +1742,7 @@ class _HomePageState extends State<HomePage> {
                             : Icons.arrow_upward,
                       ),
                       onPressed: () {
+                        _flipScope.captureBeforeReorder();
                         setState(() => sortDescending = !sortDescending);
                         unawaited(
                           widget.store.setString(
@@ -2102,29 +1753,19 @@ class _HomePageState extends State<HomePage> {
                       },
                     ),
                     if (widget.store.getString('mt.url').isNotEmpty)
-                      IconButton(
-                        tooltip: '同步 MRecorder',
-                        icon: const Icon(Icons.sync),
-                        onPressed: busy
-                            ? null
-                            : () => unawaited(
-                                _run(
-                                  () async => const MtSyncService().sync(
-                                    widget.store,
-                                    await _credentialsFor('mt'),
-                                    onProgress: (phase, done, total) {
-                                      if (mounted) {
-                                        setState(
-                                          () => _syncStatus['mt'] = total > 0
-                                              ? '$phase $done/$total'
-                                              : phase,
-                                        );
-                                      }
-                                    },
+                      ListenableBuilder(
+                        listenable: syncController,
+                        builder: (context, _) => IconButton(
+                          tooltip: '同步 MRecorder',
+                          icon: const Icon(Icons.sync),
+                          onPressed: syncController.busy
+                              ? null
+                              : () => unawaited(
+                                  syncController.syncMtNow(
+                                    onMessage: _showSnack,
                                   ),
-                                  syncKey: 'mt',
                                 ),
-                              ),
+                        ),
                       ),
                   ],
                 ],
@@ -2345,51 +1986,32 @@ class _HomePageState extends State<HomePage> {
                       ),
               ),
             Expanded(
-              child: displayItems.isEmpty
-                  ? _empty()
-                  : LayoutBuilder(
-                      builder: (context, constraints) {
-                        final columns = constraints.maxWidth >= 920
-                            ? 3
-                            : constraints.maxWidth >= 610
-                            ? 2
-                            : 1;
-                        return GridView.builder(
-                          key: libraryGridKey,
-                          controller: libraryScrollController,
-                          padding: const EdgeInsets.fromLTRB(16, 8, 16, 100),
-                          gridDelegate:
-                              SliverGridDelegateWithFixedCrossAxisCount(
-                                crossAxisCount: columns,
-                                mainAxisExtent: 146,
-                                crossAxisSpacing: 4,
-                                mainAxisSpacing: 4,
-                              ),
-                          itemCount: displayItems.length,
-                          itemBuilder: (_, i) {
-                            final item = displayItems[i];
-                            final card = switch (item) {
-                              WatchEntry entry => _entryCard(entry),
-                              List<WatchEntry> members => _seriesCard(members),
-                              _ => const SizedBox.shrink(),
-                            };
-                            if (!selecting || !canArrangeLibrarySort(sort)) {
-                              return card;
-                            }
-                            return ManualDropTarget(
-                              itemKey: libraryItemKey(item),
-                              onDrop: (source, after) => unawaited(
-                                _moveLibraryItem(
-                                  source,
-                                  libraryItemKey(item),
-                                  after,
-                                ),
-                              ),
-                              child: card,
-                            );
-                          },
-                        );
-                      },
+              child: selecting
+                  ? (displayItems.isEmpty
+                        ? _empty()
+                        : _buildLibraryGrid(displayItems))
+                  : AnimatedSwitcher(
+                      duration: const Duration(milliseconds: 180),
+                      switchInCurve: Curves.easeOutCubic,
+                      switchOutCurve: Curves.easeInCubic,
+                      transitionBuilder: (child, animation) => FadeTransition(
+                        opacity: animation,
+                        child: SlideTransition(
+                          position: Tween<Offset>(
+                            begin: const Offset(0, 0.015),
+                            end: Offset.zero,
+                          ).animate(animation),
+                          child: child,
+                        ),
+                      ),
+                      child: KeyedSubtree(
+                        key: ValueKey(
+                          'view-${openSeriesId ?? ''}-$seriesOnly-$groupSeries-${filter?.name ?? 'all'}-${displayItems.isEmpty}',
+                        ),
+                        child: displayItems.isEmpty
+                            ? _empty()
+                            : _buildLibraryGrid(displayItems),
+                      ),
                     ),
             ),
           ],
@@ -2397,6 +2019,55 @@ class _HomePageState extends State<HomePage> {
       ),
     );
   }
+
+  Widget _buildLibraryGrid(List<Object> displayItems) => LayoutBuilder(
+    builder: (context, constraints) {
+      final columns = constraints.maxWidth >= 920
+          ? 3
+          : constraints.maxWidth >= 610
+          ? 2
+          : 1;
+      return GridView.builder(
+        key: selecting ? libraryGridKey : null,
+        controller: libraryScrollController,
+        padding: const EdgeInsets.fromLTRB(16, 8, 16, 100),
+        gridDelegate: SliverGridDelegateWithFixedCrossAxisCount(
+          crossAxisCount: columns,
+          mainAxisExtent: 146,
+          crossAxisSpacing: 4,
+          mainAxisSpacing: 4,
+        ),
+        itemCount: displayItems.length,
+        itemBuilder: (_, i) {
+          final item = displayItems[i];
+          final key = libraryItemKey(item);
+          final card = switch (item) {
+            WatchEntry entry => _entryCard(entry),
+            List<WatchEntry> members => _seriesCard(members),
+            _ => const SizedBox.shrink(),
+          };
+          // Strictly bypass FLIP animation in selecting/manual-drag mode so
+          // drag handles, drop indicators, and edge auto-scroll remain 100% untouched.
+          if (selecting) {
+            if (!canArrangeLibrarySort(sort)) return card;
+            return ManualDropTarget(
+              itemKey: key,
+              onDrop: (source, after) =>
+                  unawaited(_moveLibraryItem(source, key, after)),
+              child: card,
+            );
+          }
+          return FlipGridMotionItem(
+            key: ValueKey('flip-$key'),
+            scope: _flipScope,
+            itemKey: key,
+            enabled: !selecting,
+            child: card,
+          );
+        },
+      );
+    },
+  );
 
   Widget _filterChip(String label, WatchStatus? value) => Padding(
     padding: const EdgeInsets.only(right: 8),
@@ -2437,7 +2108,9 @@ class _HomePageState extends State<HomePage> {
         Icon(
           Icons.movie_filter_outlined,
           size: 54,
-          color: Colors.blueGrey.shade300,
+          color: Theme.of(context).colorScheme.onSurfaceVariant.withValues(
+            alpha: 0.6,
+          ),
         ),
         const SizedBox(height: 12),
         Text(
@@ -2509,6 +2182,15 @@ class _HomePageState extends State<HomePage> {
     final completed = members
         .where((entry) => entry.status == WatchStatus.completed)
         .length;
+    final matchingFilterCount = filter == null
+        ? 0
+        : members.where((entry) => entry.status == filter).length;
+    final subtitleText = !seriesOnly && filter != null
+        ? (filter == WatchStatus.completed &&
+                  matchingFilterCount == members.length
+              ? '全 ${members.length} 部已看完'
+              : '${statusName(filter!)} $matchingFilterCount / ${members.length} 部')
+        : '${members.length} 部作品 · 看完 $completed 部';
     final starts = members.where((e) => e.firstWatchDate != null).toList()
       ..sort((a, b) => a.firstWatchDate!.compareTo(b.firstWatchDate!));
     final ends =
@@ -2625,7 +2307,7 @@ class _HomePageState extends State<HomePage> {
                     ),
                     const SizedBox(height: 8),
                     Text(
-                      '${members.length} 部作品 · 看完 $completed 部',
+                      subtitleText,
                       style: TextStyle(
                         color: Theme.of(context).colorScheme.primary,
                       ),
@@ -2666,6 +2348,7 @@ class _HomePageState extends State<HomePage> {
         )
         .length;
     final borderColor = Theme.of(context).colorScheme.primary;
+    final heroTag = selecting ? null : 'entry-poster-${item.id}';
     return Stack(
       clipBehavior: Clip.none,
       children: [
@@ -2678,14 +2361,21 @@ class _HomePageState extends State<HomePage> {
           ),
           child: InkWell(
             borderRadius: BorderRadius.circular(16),
-            onTap: () => selecting ? _toggleSelection(item.id) : _edit(item),
+            onTap: () => selecting
+                ? _toggleSelection(item.id)
+                : _edit(item, heroTag),
             child: Padding(
               padding: const EdgeInsets.all(12),
               child: Row(
                 children: [
                   Stack(
                     children: [
-                      Poster(url: item.coverUrl, width: 82, height: 118),
+                      Poster(
+                        url: item.coverUrl,
+                        width: 82,
+                        height: 118,
+                        heroTag: heroTag,
+                      ),
                       if (selecting)
                         Positioned(
                           top: 0,

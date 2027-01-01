@@ -139,4 +139,67 @@ void main() {
       expect(store.byBangumiId(42)!.notes, '私人记录');
     },
   );
+
+  test(
+    'first-time baseline preserves single-side rating and subsequent clear uploads rate 0',
+    () async {
+      // Case 1: local unrated + Bangumi rated (9), even with localWinsFirst=true
+      await store.put(
+        WatchEntry(
+          id: 'local-42',
+          bangumiId: 42,
+          title: '测试动漫',
+          kind: WatchKind.anime,
+          status: WatchStatus.completed,
+          updatedAt: DateTime.utc(2026, 1, 1),
+        ),
+      );
+      final fake1 = FakeBangumi([collection(type: 2, rate: 9, comment: '', episode: 0)]);
+      await const BangumiPersonalSync().sync(
+        store,
+        'token',
+        localWinsFirst: true,
+        api: fake1,
+      );
+      expect(store.byBangumiId(42)!.rating, 9);
+      expect(fake1.writes, isEmpty);
+
+      // Subsequent explicit clear in MR uploads rate: 0
+      final rated = store.byBangumiId(42)!;
+      await store.put(
+        WatchEntry.fromJson({
+          ...rated.toJson(),
+          'rating': null,
+          'updatedAt': DateTime.utc(2026, 1, 2).toIso8601String(),
+        }),
+      );
+      await const BangumiPersonalSync().sync(store, 'token', api: fake1);
+      expect(fake1.writes.single, {'id': 42, 'rate': 0});
+
+      // Case 2: local rated (9) + Bangumi unrated (0) on fresh baseline with localWinsFirst=false
+      final dir2 = await Directory.systemTemp.createTemp('mr_bangumi_rate_');
+      addTearDown(() => dir2.delete(recursive: true));
+      final store2 = await JournalStore.open(directory: dir2);
+      await store2.put(
+        WatchEntry(
+          id: 'local-42-b',
+          bangumiId: 42,
+          title: '测试动漫',
+          kind: WatchKind.anime,
+          status: WatchStatus.completed,
+          rating: 9,
+          updatedAt: DateTime.utc(2026, 1, 1),
+        ),
+      );
+      final fake2 = FakeBangumi([collection(type: 2, rate: 0, comment: '', episode: 0)]);
+      await const BangumiPersonalSync().sync(
+        store2,
+        'token',
+        localWinsFirst: false,
+        api: fake2,
+      );
+      expect(fake2.writes.single, {'id': 42, 'rate': 9});
+      expect(store2.byBangumiId(42)!.rating, 9);
+    },
+  );
 }

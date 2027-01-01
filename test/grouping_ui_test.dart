@@ -425,12 +425,23 @@ void main() {
     expect(find.text('第一季'), findsNothing);
     await tester.tap(find.text('看完'));
     await tester.pumpAndSettle();
+    // Status tabs now keep series grouped by default; toggling expands individual works.
+    expect(find.text('无职转生'), findsOneWidget);
+    expect(find.text('全 2 部已看完'), findsOneWidget);
+    expect(find.text('独立作品'), findsNothing);
+    await tester.tap(find.byTooltip('当前：按系列合并，点击展开为单部作品'));
+    await tester.pumpAndSettle();
     expect(find.text('第一季'), findsOneWidget);
     expect(find.text('OVA'), findsOneWidget);
     expect(find.text('无职转生'), findsNothing);
     await tester.tap(find.text('统计'));
     await tester.pumpAndSettle();
     expect(find.text('年度回顾'), findsOneWidget);
+    // Series-merged default shows 2 works covering 3 entries; single-entry mode shows 3.
+    expect(find.text('作品（共 3 季/篇）'), findsOneWidget);
+    expect(find.text('2'), findsWidgets);
+    await tester.tap(find.text('按单条目'));
+    await tester.pumpAndSettle();
     expect(find.text('3'), findsWidgets);
   });
 }

@@ -1,3 +1,5 @@
+import 'package:flutter/foundation.dart';
+
 import '../model/watch_entry.dart';
 import 'bangumi.dart';
 import 'bangumi_error.dart';
@@ -17,12 +19,21 @@ class BangumiMetadataSync {
   Future<BangumiMetadataResult> sync(
     JournalStore store, {
     bool force = false,
+    bool onlyMissingMetadata = false,
     void Function(int done, int total)? onProgress,
   }) async {
     final byId = <int, List<String>>{};
     for (final entry in store.entries) {
       final id = entry.bangumiId;
-      if (id != null) byId.putIfAbsent(id, () => []).add(entry.id);
+      if (id == null) continue;
+      if (onlyMissingMetadata &&
+          (entry.bangumiTags.isNotEmpty ||
+              entry.bangumiStudios.isNotEmpty ||
+              entry.airDate.isNotEmpty ||
+              entry.bangumiScore != null)) {
+        continue;
+      }
+      byId.putIfAbsent(id, () => []).add(entry.id);
     }
     final ids = byId.keys.toList();
     if (ids.isEmpty) return const BangumiMetadataResult(0, 0, 0);
@@ -79,10 +90,26 @@ class BangumiMetadataSync {
               current.episodeCountManual || subject.episodeCount <= 0
               ? current.episodeCount
               : subject.episodeCount;
+          final bangumiTags = subject.tags.isEmpty
+              ? current.bangumiTags
+              : subject.tags;
+          final bangumiStudios = subject.studios.isEmpty
+              ? current.bangumiStudios
+              : subject.studios;
+          final airDate = subject.airDate.isEmpty
+              ? current.airDate
+              : subject.airDate;
+          final bangumiScore = subject.score ?? current.bangumiScore;
+          final bangumiRank = subject.rank ?? current.bangumiRank;
           if (originalTitle == current.originalTitle &&
               summary == current.summary &&
               coverUrl == current.coverUrl &&
-              episodeCount == current.episodeCount) {
+              episodeCount == current.episodeCount &&
+              listEquals(bangumiTags, current.bangumiTags) &&
+              listEquals(bangumiStudios, current.bangumiStudios) &&
+              airDate == current.airDate &&
+              bangumiScore == current.bangumiScore &&
+              bangumiRank == current.bangumiRank) {
             continue;
           }
           final now = DateTime.now().toUtc();
@@ -92,6 +119,11 @@ class BangumiMetadataSync {
               summary: summary,
               coverUrl: coverUrl,
               episodeCount: episodeCount,
+              bangumiTags: bangumiTags,
+              bangumiStudios: bangumiStudios,
+              airDate: airDate,
+              bangumiScore: bangumiScore,
+              bangumiRank: bangumiRank,
               updatedAt: now.isAfter(current.updatedAt)
                   ? now
                   : current.updatedAt.add(const Duration(milliseconds: 1)),

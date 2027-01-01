@@ -10,6 +10,9 @@ import 'data/journal_store.dart';
 import 'pages/recovery_page.dart';
 
 export 'app.dart';
+export 'controllers/sync_controller.dart';
+export 'controllers/update_controller.dart';
+export 'data/series_suggester.dart';
 export 'logic/library_sort.dart';
 export 'pages/bangumi_search_page.dart';
 export 'pages/entry_editor.dart';

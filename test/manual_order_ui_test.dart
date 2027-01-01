@@ -180,6 +180,8 @@ void main() {
     await tester.pumpAndSettle();
     await tester.tap(find.text('设置').first);
     await tester.pumpAndSettle();
+    await tester.tap(find.text('外观与启动'));
+    await tester.pumpAndSettle();
     final reset = find.text('恢复默认顺序');
     await tester.ensureVisible(reset);
     await tester.tap(reset);

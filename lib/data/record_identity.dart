@@ -137,6 +137,11 @@ WatchEntry _fillMissing(WatchEntry primary, WatchEntry secondary) {
     kazumiSource: text(primary.kazumiSource, secondary.kazumiSource),
     seriesId: text(primary.seriesId, secondary.seriesId),
     seriesName: text(primary.seriesName, secondary.seriesName),
+    bangumiTags: list(primary.bangumiTags, secondary.bangumiTags),
+    bangumiStudios: list(primary.bangumiStudios, secondary.bangumiStudios),
+    airDate: text(primary.airDate, secondary.airDate),
+    bangumiScore: primary.bangumiScore ?? secondary.bangumiScore,
+    bangumiRank: primary.bangumiRank ?? secondary.bangumiRank,
     updatedAt: primary.updatedAt,
   );
 }

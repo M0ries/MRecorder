@@ -1,9 +1,16 @@
 import 'dart:async';
+import 'dart:io';
+import 'dart:ui' as ui;
 
+import 'package:file_selector/file_selector.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
+import 'package:path_provider/path_provider.dart';
+import 'package:share_plus/share_plus.dart';
+import 'package:url_launcher/url_launcher.dart';
 
 import '../data/bangumi.dart';
+import '../data/content_cache.dart';
 import '../logic/library_sort.dart';
 import '../model/watch_entry.dart';
 import '../widgets/partial_date_picker.dart';
@@ -16,10 +23,14 @@ class EntryEditor extends StatefulWidget {
     this.entry,
     this.bangumiToken = '',
     this.seriesOptions = const {},
+    this.heroTag,
+    this.launchExternalUrl,
   });
   final WatchEntry? entry;
   final String bangumiToken;
   final Map<String, String> seriesOptions;
+  final Object? heroTag;
+  final Future<bool> Function(Uri url)? launchExternalUrl;
   @override
   State<EntryEditor> createState() => _EntryEditorState();
 }
@@ -40,10 +51,16 @@ class _EntryEditorState extends State<EntryEditor> {
   late bool favorite;
   late bool episodeCountManual;
   bool refreshingEpisodeCount = false;
+  bool savingCover = false;
   double? rating;
   DateTime? first, finish, drop;
   late DatePrecision firstPrecision, finishPrecision, dropPrecision;
   late List<RewatchSession> rewatches;
+  late List<String> bangumiTags;
+  late List<String> bangumiStudios;
+  late String airDate;
+  double? bangumiScore;
+  int? bangumiRank;
 
   @override
   void initState() {
@@ -72,6 +89,11 @@ class _EntryEditorState extends State<EntryEditor> {
     drop = e?.dropDate;
     dropPrecision = e?.dropPrecision ?? DatePrecision.day;
     rewatches = [...?e?.effectiveRewatchSessions];
+    bangumiTags = [...?e?.bangumiTags];
+    bangumiStudios = [...?e?.bangumiStudios];
+    airDate = e?.airDate ?? '';
+    bangumiScore = e?.bangumiScore;
+    bangumiRank = e?.bangumiRank;
     final initialTotal = int.tryParse(episodeCount.text);
     if (status == WatchStatus.completed &&
         initialTotal != null &&
@@ -92,14 +114,21 @@ class _EntryEditorState extends State<EntryEditor> {
     try {
       final subject = await BangumiClient(token: widget.bangumiToken)
           .detail(id, refresh: force);
-      if (mounted && subject.episodeCount > 0 && !episodeCountManual) {
+      if (mounted) {
         setState(() {
-          episodeCount.text = subject.episodeCount.toString();
-          if (status == WatchStatus.completed) {
-            episode.text = subject.episodeCount.toString();
+          if (subject.episodeCount > 0 && !episodeCountManual) {
+            episodeCount.text = subject.episodeCount.toString();
+            if (status == WatchStatus.completed) {
+              episode.text = subject.episodeCount.toString();
+            }
           }
           if (subject.summary.isNotEmpty) summary.text = subject.summary;
           if (subject.coverUrl.isNotEmpty) cover.text = subject.coverUrl;
+          if (subject.tags.isNotEmpty) bangumiTags = subject.tags;
+          if (subject.studios.isNotEmpty) bangumiStudios = subject.studios;
+          if (subject.airDate.isNotEmpty) airDate = subject.airDate;
+          if (subject.score != null) bangumiScore = subject.score;
+          if (subject.rank != null) bangumiRank = subject.rank;
         });
       }
     } catch (error) {
@@ -163,6 +192,140 @@ class _EntryEditorState extends State<EntryEditor> {
       if (next != null) setState(() => change(next.date, next.precision));
     },
   );
+
+  void _notify(String message) {
+    if (mounted) {
+      ScaffoldMessenger.of(context)
+          .showSnackBar(SnackBar(content: Text(message)));
+    }
+  }
+
+  Future<void> _openBangumiPage() async {
+    final id = widget.entry?.bangumiId;
+    if (id == null) return;
+    final uri = Uri.https('bangumi.tv', '/subject/$id');
+    final launch =
+        widget.launchExternalUrl ??
+        (Uri u) => launchUrl(u, mode: LaunchMode.externalApplication);
+    try {
+      if (await launch(uri)) return;
+    } catch (_) {}
+    _notify('无法打开浏览器');
+  }
+
+  Future<void> _copyTitle() async {
+    final text = title.text.trim();
+    if (text.isEmpty) return;
+    try {
+      await Clipboard.setData(ClipboardData(text: text));
+      _notify('标题已复制');
+    } catch (_) {
+      _notify('复制失败，请重试');
+    }
+  }
+
+  Future<void> _copyBangumiLink() async {
+    final id = widget.entry?.bangumiId;
+    if (id == null) return;
+    try {
+      await Clipboard.setData(
+        ClipboardData(text: 'https://bangumi.tv/subject/$id'),
+      );
+      _notify('Bangumi 链接已复制');
+    } catch (_) {
+      _notify('复制失败，请重试');
+    }
+  }
+
+  Future<void> _saveCover() async {
+    if (savingCover) return;
+    final url = cover.text.trim();
+    if (url.isEmpty) {
+      _notify('暂无封面');
+      return;
+    }
+    setState(() => savingCover = true);
+    try {
+      final cached = await ContentCache.instance.cover(url);
+      if (cached == null || !await cached.exists()) {
+        throw StateError('Cover unavailable');
+      }
+      final codec = await ui.instantiateImageCodec(await cached.readAsBytes());
+      final Uint8List pngBytes;
+      try {
+        final frame = await codec.getNextFrame();
+        try {
+          final byteData = await frame.image.toByteData(
+            format: ui.ImageByteFormat.png,
+          );
+          if (byteData == null) {
+            throw StateError('Failed to encode cover PNG');
+          }
+          pngBytes = byteData.buffer.asUint8List();
+        } finally {
+          frame.image.dispose();
+        }
+      } finally {
+        codec.dispose();
+      }
+
+      final safeTitle = String.fromCharCodes(
+        title.text
+            .trim()
+            .replaceAll(RegExp(r'[<>:"/\\|?*\x00-\x1f]'), '_')
+            .trim()
+            .runes
+            .take(60),
+      );
+      final baseName = safeTitle.isEmpty ? '封面' : safeTitle;
+      final bangumiId = widget.entry?.bangumiId;
+      final fileName = bangumiId != null
+          ? '$baseName-$bangumiId.png'
+          : '$baseName.png';
+
+      if (Platform.isIOS) {
+        final directory = await getApplicationDocumentsDirectory();
+        final destination =
+            '${directory.path}${Platform.pathSeparator}$fileName';
+        await File(destination).writeAsBytes(pngBytes, flush: true);
+        if (!mounted) return;
+        final box = context.findRenderObject() as RenderBox?;
+        final center = box == null
+            ? MediaQuery.sizeOf(context).center(Offset.zero)
+            : box.localToGlobal(box.size.center(Offset.zero));
+        await SharePlus.instance.share(
+          ShareParams(
+            files: [XFile(destination, mimeType: 'image/png')],
+            fileNameOverrides: [fileName],
+            sharePositionOrigin: Rect.fromCenter(
+              center: center,
+              width: 1,
+              height: 1,
+            ),
+          ),
+        );
+        return;
+      }
+
+      final location = await getSaveLocation(
+        suggestedName: fileName,
+        acceptedTypeGroups: const [
+          XTypeGroup(label: 'PNG 图片', extensions: ['png']),
+        ],
+      );
+      if (location == null) return;
+      await XFile.fromData(
+        pngBytes,
+        mimeType: 'image/png',
+        name: fileName,
+      ).saveTo(location.path);
+      _notify('封面已保存');
+    } catch (_) {
+      _notify('封面保存失败，请重试');
+    } finally {
+      if (mounted) setState(() => savingCover = false);
+    }
+  }
 
   Future<void> save() async {
     if (!formKey.currentState!.validate()) return;
@@ -244,6 +407,11 @@ class _EntryEditorState extends State<EntryEditor> {
         kazumiSource: old?.kazumiSource ?? '',
         seriesId: seriesId,
         seriesName: seriesName,
+        bangumiTags: bangumiTags,
+        bangumiStudios: bangumiStudios,
+        airDate: airDate,
+        bangumiScore: bangumiScore,
+        bangumiRank: bangumiRank,
         updatedAt: now,
       ),
     );
@@ -253,35 +421,59 @@ class _EntryEditorState extends State<EntryEditor> {
   Widget build(BuildContext context) {
     final bangumiLinked = widget.entry?.bangumiId != null;
     final watched = status != WatchStatus.planned;
+    final showMoreActions =
+        widget.entry != null ||
+        cover.text.trim().isNotEmpty ||
+        title.text.trim().isNotEmpty;
     return Scaffold(
       appBar: AppBar(
         title: Text(widget.entry == null ? '添加记录' : '编辑记录'),
         actions: [
+          if (showMoreActions)
+            PopupMenuButton<String>(
+              tooltip: '更多操作',
+              icon: const Icon(Icons.more_horiz_rounded),
+              onSelected: (action) {
+                switch (action) {
+                  case 'save_cover':
+                    unawaited(_saveCover());
+                  case 'copy_title':
+                    unawaited(_copyTitle());
+                  case 'copy_link':
+                    unawaited(_copyBangumiLink());
+                  case 'open_bgm':
+                    unawaited(_openBangumiPage());
+                }
+              },
+              itemBuilder: (_) => [
+                PopupMenuItem(
+                  value: 'save_cover',
+                  enabled: !savingCover && cover.text.trim().isNotEmpty,
+                  child: Text(savingCover ? '保存中…' : '保存封面'),
+                ),
+                PopupMenuItem(
+                  value: 'copy_title',
+                  enabled: title.text.trim().isNotEmpty,
+                  child: const Text('复制标题'),
+                ),
+                if (bangumiLinked) ...[
+                  const PopupMenuItem(
+                    value: 'copy_link',
+                    child: Text('复制 Bangumi 链接'),
+                  ),
+                  const PopupMenuItem(
+                    value: 'open_bgm',
+                    child: Text('在 Bangumi 打开'),
+                  ),
+                ],
+              ],
+            ),
           if (widget.entry != null)
             IconButton(
               tooltip: '删除',
               icon: const Icon(Icons.delete_outline),
-              onPressed: () async {
-                final yes = await showDialog<bool>(
-                  context: context,
-                  builder: (_) => AlertDialog(
-                    title: const Text('删除这条记录？'),
-                    content: const Text('删除会同步到其他 MRecorder 设备。'),
-                    actions: [
-                      TextButton(
-                        onPressed: () => Navigator.pop(context, false),
-                        child: const Text('取消'),
-                      ),
-                      TextButton(
-                        onPressed: () => Navigator.pop(context, true),
-                        child: const Text('删除'),
-                      ),
-                    ],
-                  ),
-                );
-                if (yes == true && context.mounted) {
-                  Navigator.pop(context, widget.entry!.copyWith(deleted: true));
-                }
+              onPressed: () {
+                Navigator.pop(context, widget.entry!.copyWith(deleted: true));
               },
             ),
           TextButton(onPressed: save, child: const Text('保存')),
@@ -298,7 +490,12 @@ class _EntryEditorState extends State<EntryEditor> {
                 Row(
                   crossAxisAlignment: CrossAxisAlignment.start,
                   children: [
-                    Poster(url: cover.text, width: 96, height: 132),
+                    Poster(
+                      url: cover.text,
+                      width: 96,
+                      height: 132,
+                      heroTag: widget.heroTag,
+                    ),
                     const SizedBox(width: 16),
                     Expanded(
                       child: Column(
@@ -342,6 +539,18 @@ class _EntryEditorState extends State<EntryEditor> {
                     controller: cover,
                     onChanged: (_) => setState(() {}),
                     decoration: const InputDecoration(labelText: '封面图片链接'),
+                  ),
+                ] else if (bangumiTags.isNotEmpty ||
+                    bangumiStudios.isNotEmpty ||
+                    airDate.isNotEmpty ||
+                    bangumiScore != null) ...[
+                  const SizedBox(height: 12),
+                  _BangumiMetadataCard(
+                    tags: bangumiTags,
+                    studios: bangumiStudios,
+                    airDate: airDate,
+                    score: bangumiScore,
+                    rank: bangumiRank,
                   ),
                 ],
                 const SizedBox(height: 12),
@@ -419,90 +628,108 @@ class _EntryEditorState extends State<EntryEditor> {
                     }
                   },
                 ),
-                if (watched) ...[
-                  const Divider(),
-                  dateField('首看日期', first, firstPrecision, (v, p) {
-                    first = v;
-                    firstPrecision = p;
-                  }),
-                  if (status == WatchStatus.completed)
-                    dateField('看完日期', finish, finishPrecision, (v, p) {
-                      finish = v;
-                      finishPrecision = p;
-                    }),
-                  if (status == WatchStatus.dropped)
-                    dateField('弃坑日期', drop, dropPrecision, (v, p) {
-                      drop = v;
-                      dropPrecision = p;
-                    }),
-                ],
-                if (status == WatchStatus.completed) ...[
-                  const SizedBox(height: 8),
-                  Row(
+                AnimatedSize(
+                  duration: const Duration(milliseconds: 220),
+                  curve: Curves.easeOutCubic,
+                  alignment: Alignment.topCenter,
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
                     children: [
-                      const Expanded(
-                        child: Text('多刷日期', style: TextStyle(fontSize: 16)),
-                      ),
-                      TextButton.icon(
-                        onPressed: rewatches.length >= 99
-                            ? null
-                            : () => setState(
-                                () => rewatches.add(const RewatchSession()),
+                      if (watched) ...[
+                        const Divider(),
+                        dateField('首看日期', first, firstPrecision, (v, p) {
+                          first = v;
+                          firstPrecision = p;
+                        }),
+                        if (status == WatchStatus.completed)
+                          dateField('看完日期', finish, finishPrecision, (v, p) {
+                            finish = v;
+                            finishPrecision = p;
+                          }),
+                        if (status == WatchStatus.dropped)
+                          dateField('弃坑日期', drop, dropPrecision, (v, p) {
+                            drop = v;
+                            dropPrecision = p;
+                          }),
+                      ],
+                      if (status == WatchStatus.completed) ...[
+                        const SizedBox(height: 8),
+                        Row(
+                          children: [
+                            const Expanded(
+                              child: Text(
+                                '多刷日期',
+                                style: TextStyle(fontSize: 16),
                               ),
-                        icon: const Icon(Icons.add),
-                        label: const Text('添加'),
-                      ),
+                            ),
+                            TextButton.icon(
+                              onPressed: rewatches.length >= 99
+                                  ? null
+                                  : () => setState(
+                                      () => rewatches.add(
+                                        const RewatchSession(),
+                                      ),
+                                    ),
+                              icon: const Icon(Icons.add),
+                              label: const Text('添加'),
+                            ),
+                          ],
+                        ),
+                        for (var i = 0; i < rewatches.length; i++)
+                          Padding(
+                            padding: const EdgeInsets.only(bottom: 8),
+                            child: Card(
+                              child: Padding(
+                                padding: const EdgeInsets.symmetric(
+                                  horizontal: 12,
+                                ),
+                                child: Column(
+                                  children: [
+                                    Row(
+                                      children: [
+                                        Expanded(child: Text('${i + 2}刷')),
+                                        IconButton(
+                                          tooltip: '删除这次多刷',
+                                          icon: const Icon(Icons.close),
+                                          onPressed: () => setState(
+                                            () => rewatches.removeAt(i),
+                                          ),
+                                        ),
+                                      ],
+                                    ),
+                                    dateField(
+                                      '开始日期',
+                                      rewatches[i].startDate,
+                                      rewatches[i].startPrecision,
+                                      (date, precision) {
+                                        rewatches[i] = rewatches[i].copyWith(
+                                          startDate: date,
+                                          startPrecision: precision,
+                                          clearStart: date == null,
+                                        );
+                                      },
+                                    ),
+                                    dateField(
+                                      '结束日期',
+                                      rewatches[i].endDate,
+                                      rewatches[i].endPrecision,
+                                      (date, precision) {
+                                        rewatches[i] = rewatches[i].copyWith(
+                                          endDate: date,
+                                          endPrecision: precision,
+                                          clearEnd: date == null,
+                                        );
+                                      },
+                                    ),
+                                  ],
+                                ),
+                              ),
+                            ),
+                          ),
+                      ],
                     ],
                   ),
-                  for (var i = 0; i < rewatches.length; i++)
-                    Padding(
-                      padding: const EdgeInsets.only(bottom: 8),
-                      child: Card(
-                        child: Padding(
-                          padding: const EdgeInsets.symmetric(horizontal: 12),
-                          child: Column(
-                            children: [
-                              Row(
-                                children: [
-                                  Expanded(child: Text('${i + 2}刷')),
-                                  IconButton(
-                                    tooltip: '删除这次多刷',
-                                    icon: const Icon(Icons.close),
-                                    onPressed: () =>
-                                        setState(() => rewatches.removeAt(i)),
-                                  ),
-                                ],
-                              ),
-                              dateField(
-                                '开始日期',
-                                rewatches[i].startDate,
-                                rewatches[i].startPrecision,
-                                (date, precision) {
-                                  rewatches[i] = rewatches[i].copyWith(
-                                    startDate: date,
-                                    startPrecision: precision,
-                                    clearStart: date == null,
-                                  );
-                                },
-                              ),
-                              dateField(
-                                '结束日期',
-                                rewatches[i].endDate,
-                                rewatches[i].endPrecision,
-                                (date, precision) {
-                                  rewatches[i] = rewatches[i].copyWith(
-                                    endDate: date,
-                                    endPrecision: precision,
-                                    clearEnd: date == null,
-                                  );
-                                },
-                              ),
-                            ],
-                          ),
-                        ),
-                      ),
-                    ),
-                ],
+                ),
                 const Divider(),
                 Row(
                   children: [
@@ -613,64 +840,149 @@ class _EntryEditorState extends State<EntryEditor> {
                     padding: const EdgeInsets.only(top: 8),
                     child: Text(
                       'Kazumi 播放位置：${formatDurationMs(widget.entry!.progressMs)}',
-                      style: TextStyle(color: Colors.blueGrey.shade600),
-                    ),
-                  ),
-                if (watched) ...[
-                  const SizedBox(height: 18),
-                  Row(
-                    children: [
-                      const Text('我的评分'),
-                      const Spacer(),
-                      Text(
-                        rating == null
-                            ? '未评分'
-                            : '${rating!.toStringAsFixed(1)} / 10',
-                      ),
-                    ],
-                  ),
-                  Slider(
-                    value: rating ?? 0,
-                    min: 0,
-                    max: 10,
-                    divisions: widget.entry?.bangumiId == null ? 20 : 10,
-                    label: rating?.toStringAsFixed(1),
-                    onChanged: (v) => setState(() => rating = v),
-                  ),
-                  Align(
-                    alignment: Alignment.centerRight,
-                    child: TextButton(
-                      onPressed: () => setState(() => rating = null),
-                      child: const Text('清除评分'),
-                    ),
-                  ),
-                  TextFormField(
-                    controller: notes,
-                    maxLines: 4,
-                    decoration: const InputDecoration(
-                      labelText: '私人笔记',
-                      alignLabelWithHint: true,
-                    ),
-                  ),
-                  if (bangumiLinked) ...[
-                    const SizedBox(height: 12),
-                    TextFormField(
-                      controller: bangumiComment,
-                      maxLines: 4,
-                      decoration: const InputDecoration(
-                        labelText: 'Bangumi 简评',
-                        helperText: '同步后会显示在 Bangumi；请勿填写私人内容',
-                        alignLabelWithHint: true,
+                      style: TextStyle(
+                        color: Theme.of(context).colorScheme.onSurfaceVariant,
                       ),
                     ),
-                  ],
-                ],
+                  ),
+                AnimatedSize(
+                  duration: const Duration(milliseconds: 220),
+                  curve: Curves.easeOutCubic,
+                  alignment: Alignment.topCenter,
+                  child: watched
+                      ? Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: [
+                            const SizedBox(height: 18),
+                            Row(
+                              children: [
+                                const Text('我的评分'),
+                                const Spacer(),
+                                Text(
+                                  rating == null
+                                      ? '未评分'
+                                      : '${rating!.toStringAsFixed(1)} / 10',
+                                ),
+                              ],
+                            ),
+                            Slider(
+                              value: rating ?? 0,
+                              min: 0,
+                              max: 10,
+                              divisions: widget.entry?.bangumiId == null
+                                  ? 20
+                                  : 10,
+                              label: rating?.toStringAsFixed(1),
+                              onChanged: (v) => setState(() => rating = v),
+                            ),
+                            Align(
+                              alignment: Alignment.centerRight,
+                              child: TextButton(
+                                onPressed: () => setState(() => rating = null),
+                                child: const Text('清除评分'),
+                              ),
+                            ),
+                            TextFormField(
+                              controller: notes,
+                              maxLines: 4,
+                              decoration: const InputDecoration(
+                                labelText: '私人笔记',
+                                alignLabelWithHint: true,
+                              ),
+                            ),
+                            if (bangumiLinked) ...[
+                              const SizedBox(height: 12),
+                              TextFormField(
+                                controller: bangumiComment,
+                                maxLines: 4,
+                                decoration: const InputDecoration(
+                                  labelText: 'Bangumi 简评',
+                                  helperText: '同步后会显示在 Bangumi；请勿填写私人内容',
+                                  alignLabelWithHint: true,
+                                ),
+                              ),
+                            ],
+                          ],
+                        )
+                      : const SizedBox(width: double.infinity),
+                ),
                 const SizedBox(height: 18),
                 FilledButton(onPressed: save, child: const Text('保存记录')),
               ],
             ),
           ),
         ),
+      ),
+    );
+  }
+}
+
+class _BangumiMetadataCard extends StatelessWidget {
+  const _BangumiMetadataCard({
+    required this.tags,
+    required this.studios,
+    required this.airDate,
+    this.score,
+    this.rank,
+  });
+
+  final List<String> tags;
+  final List<String> studios;
+  final String airDate;
+  final double? score;
+  final int? rank;
+
+  @override
+  Widget build(BuildContext context) {
+    final scheme = Theme.of(context).colorScheme;
+    final metaParts = <String>[
+      if (airDate.isNotEmpty) '首播 $airDate',
+      if (studios.isNotEmpty) '制作 ${studios.join(' / ')}',
+      if (score != null)
+        'Bangumi ${score!.toStringAsFixed(1)} 分${rank != null ? ' (#$rank)' : ''}',
+    ];
+    return Container(
+      padding: const EdgeInsets.all(12),
+      decoration: BoxDecoration(
+        color: scheme.surfaceContainerLow,
+        borderRadius: BorderRadius.circular(12),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          if (metaParts.isNotEmpty)
+            Text(
+              metaParts.join(' · '),
+              style: Theme.of(context).textTheme.bodySmall?.copyWith(
+                color: scheme.onSurfaceVariant,
+              ),
+            ),
+          if (metaParts.isNotEmpty && tags.isNotEmpty) const SizedBox(height: 8),
+          if (tags.isNotEmpty)
+            Wrap(
+              spacing: 6,
+              runSpacing: 6,
+              children: [
+                for (final tag in tags)
+                  Container(
+                    padding: const EdgeInsets.symmetric(
+                      horizontal: 9,
+                      vertical: 4,
+                    ),
+                    decoration: BoxDecoration(
+                      color: scheme.secondaryContainer.withValues(alpha: 0.7),
+                      borderRadius: BorderRadius.circular(8),
+                    ),
+                    child: Text(
+                      tag,
+                      style: Theme.of(context).textTheme.labelSmall?.copyWith(
+                        color: scheme.onSecondaryContainer,
+                      ),
+                    ),
+                  ),
+              ],
+            ),
+        ],
       ),
     );
   }
