@@ -81,7 +81,6 @@ class KazumiImportService {
       await directory.create(recursive: true);
       final temporary = File('${cache.path}.tmp');
       await temporary.writeAsString(jsonEncode({'files': next}), flush: true);
-      if (Platform.isWindows && await cache.exists()) await cache.delete();
       await temporary.rename(cache.path);
       return imported;
     } finally {

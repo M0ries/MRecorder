@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 
@@ -5,12 +6,18 @@ import 'package:crypto/crypto.dart';
 import 'package:path_provider/path_provider.dart';
 
 class ContentCache {
-  ContentCache._() : _baseDirectory = null;
-  ContentCache.inDirectory(Directory directory) : _baseDirectory = directory;
+  ContentCache._() : _baseDirectory = null, maxDiskBytes = 200 * 1024 * 1024;
+  ContentCache.inDirectory(
+    Directory directory, {
+    this.maxDiskBytes = 200 * 1024 * 1024,
+  }) : _baseDirectory = directory;
+
   static final instance = ContentCache._();
   final Directory? _baseDirectory;
+  final int maxDiskBytes;
   final Map<String, Future<File?>> _covers = {};
   Future<void> _historyPending = Future<void>.value();
+  bool _prunedThisSession = false;
 
   Future<T> _changeHistory<T>(Future<T> Function() change) {
     final result = _historyPending.then((_) => change());
@@ -27,6 +34,10 @@ class ContentCache {
       '${base.path}${Platform.pathSeparator}mt-content',
     );
     await directory.create(recursive: true);
+    if (!_prunedThisSession) {
+      _prunedThisSession = true;
+      unawaited(prune());
+    }
     return directory;
   }
 
@@ -91,7 +102,6 @@ class ContentCache {
     final file = await _searchHistoryFile(scope);
     final temporary = File('${file.path}.tmp');
     await temporary.writeAsString(jsonEncode(values), flush: true);
-    if (Platform.isWindows && await file.exists()) await file.delete();
     await temporary.rename(file.path);
   }
 
@@ -117,7 +127,9 @@ class ContentCache {
     }
     try {
       final value = await fetch();
-      await file.writeAsString(jsonEncode(value));
+      final temporary = File('${file.path}.tmp');
+      await temporary.writeAsString(jsonEncode(value), flush: true);
+      await temporary.rename(file.path);
       return value;
     } catch (_) {
       if (cached != null && !refresh) return cached;
@@ -125,8 +137,27 @@ class ContentCache {
     }
   }
 
-  Future<File?> cover(String url) =>
-      _covers.putIfAbsent(url, () => _downloadCover(url));
+  Future<File?> cover(String url) {
+    final existing = _covers[url];
+    if (existing != null) return existing;
+    late final Future<File?> future;
+    future = _downloadCover(url).then(
+      (file) {
+        if (file == null && identical(_covers[url], future)) {
+          _covers.remove(url);
+        }
+        return file;
+      },
+      onError: (Object error, StackTrace stack) {
+        if (identical(_covers[url], future)) {
+          _covers.remove(url);
+        }
+        return null;
+      },
+    );
+    _covers[url] = future;
+    return future;
+  }
 
   Future<File?> _downloadCover(String url) async {
     final uri = Uri.tryParse(url);
@@ -145,7 +176,13 @@ class ContentCache {
       final response = await request.close().timeout(
         const Duration(seconds: 15),
       );
-      if (response.statusCode != 200 || response.contentLength > 10000000) {
+      final mime = response.headers.contentType?.mimeType.toLowerCase() ?? '';
+      if (response.statusCode != 200 ||
+          response.contentLength > 10000000 ||
+          (mime.isNotEmpty &&
+              !mime.startsWith('image/') &&
+              mime != 'application/octet-stream')) {
+        await response.drain<void>();
         return null;
       }
       final bytes = await response
@@ -156,13 +193,55 @@ class ContentCache {
           })
           .timeout(const Duration(seconds: 20));
       if (bytes.isEmpty) return null;
-      await file.writeAsBytes(bytes, flush: true);
+      final temporary = File('${file.path}.tmp');
+      await temporary.writeAsBytes(bytes, flush: true);
+      await temporary.rename(file.path);
       return file;
     } catch (_) {
       return null;
     } finally {
       client.close(force: true);
     }
+  }
+
+  Future<void> prune({int? maxBytes}) async {
+    final limit = maxBytes ?? maxDiskBytes;
+    if (limit <= 0) return;
+    final base = _baseDirectory ?? await getApplicationCacheDirectory();
+    final directory = Directory(
+      '${base.path}${Platform.pathSeparator}mt-content',
+    );
+    if (!await directory.exists()) return;
+    try {
+      final entries = <({File file, int size, DateTime modified})>[];
+      var total = 0;
+      await for (final entity in directory.list()) {
+        if (entity is! File) continue;
+        final name = entity.uri.pathSegments.isEmpty
+            ? ''
+            : entity.uri.pathSegments.last;
+        if (name.startsWith('search-') || name.endsWith('.tmp')) continue;
+        try {
+          final stat = await entity.stat();
+          total += stat.size;
+          entries.add((
+            file: entity,
+            size: stat.size,
+            modified: stat.modified,
+          ));
+        } catch (_) {}
+      }
+      if (total <= limit) return;
+      entries.sort((a, b) => a.modified.compareTo(b.modified));
+      for (final item in entries) {
+        if (total <= limit) break;
+        try {
+          await item.file.delete();
+          total -= item.size;
+        } catch (_) {}
+      }
+      _covers.clear();
+    } catch (_) {}
   }
 
   Future<void> clear() async {

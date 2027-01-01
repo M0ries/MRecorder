@@ -4,8 +4,8 @@ import 'dart:io';
 import 'package:crypto/crypto.dart';
 import 'package:path_provider/path_provider.dart';
 
-import '../model/watch_entry.dart';
 import '../model/manual_order.dart';
+import '../model/watch_entry.dart';
 import 'journal_store.dart';
 import 'record_identity.dart';
 import 'webdav.dart';
@@ -20,6 +20,14 @@ typedef SyncProgress = void Function(String phase, int done, int total);
 
 class MtSyncService {
   const MtSyncService();
+
+  static WatchEntry _clampClockSkew(WatchEntry entry, DateTime now) {
+    final maxAllowed = now.add(const Duration(minutes: 5));
+    if (entry.updatedAt.isAfter(maxAllowed)) {
+      return entry.copyWith(updatedAt: now);
+    }
+    return entry;
+  }
 
   Future<MtSyncResult> sync(
     JournalStore store,
@@ -66,8 +74,11 @@ class MtSyncService {
           .where((item) => item.name.endsWith('.json'))
           .toList();
       final remote = <String, WatchEntry>{};
+      final remoteExists = <String>{};
+      final remoteEtags = <String, String?>{};
       final next = <String, Map<String, dynamic>>{};
       var scanned = 0;
+      final now = DateTime.now().toUtc();
       for (var offset = 0; offset < resources.length; offset += 6) {
         final batch = resources.skip(offset).take(6).toList();
         final loaded = await Future.wait(
@@ -76,38 +87,54 @@ class MtSyncService {
             if (resource.version != null &&
                 cached?['version'] == resource.version) {
               try {
-                return WatchEntry.fromJson(
-                  Map<String, dynamic>.from(cached!['record'] as Map),
+                return (
+                  entry: WatchEntry.fromJson(
+                    Map<String, dynamic>.from(cached!['record'] as Map),
+                  ),
+                  version: resource.version,
                 );
               } catch (_) {
                 // Fetch this record again if only its cached copy is damaged.
               }
             }
-            final raw = await client.read('MT/records/${resource.name}');
-            return raw == null
+            final readResult = await client.readWithVersion(
+              'MT/records/${resource.name}',
+            );
+            return readResult == null
                 ? null
-                : WatchEntry.fromJson(
-                    Map<String, dynamic>.from(jsonDecode(raw) as Map),
+                : (
+                    entry: WatchEntry.fromJson(
+                      Map<String, dynamic>.from(
+                        jsonDecode(readResult.content) as Map,
+                      ),
+                    ),
+                    version: readResult.version ?? resource.version,
                   );
           }),
         );
         for (var i = 0; i < batch.length; i++) {
           final resource = batch[i];
-          final item = loaded[i];
-          if (item == null) continue;
+          final result = loaded[i];
+          if (result == null) continue;
+          final item = _clampClockSkew(result.entry, now);
           if (resource.name != '${item.id}.json') {
             throw const FormatException('WebDAV 文件名与记录 ID 不一致');
           }
           remote[item.id] = item;
+          remoteExists.add(item.id);
+          remoteEtags[item.id] = result.version;
           next[resource.name] = {
-            'version': resource.version,
+            'version': result.version,
             'record': item.toJson(),
           };
         }
         scanned += batch.length;
         onProgress?.call('检查云端记录', scanned, resources.length);
       }
-      final local = {for (final item in store.allEntries) item.id: item};
+      final local = {
+        for (final item in store.allEntries)
+          item.id: _clampClockSkew(item, now),
+      };
       final desired = reconcileRecordIdentities([
         ...local.values,
         ...remote.values,
@@ -123,31 +150,103 @@ class MtSyncService {
       }
       // Finish every read before writing, so a failed read cannot overwrite cloud data.
       if (incoming.isNotEmpty) await store.putAll(incoming);
+      final conflictIncoming = <WatchEntry>[];
       var uploaded = 0;
       for (var offset = 0; offset < outgoing.length; offset += 4) {
         final batch = outgoing.skip(offset).take(4).toList();
         await Future.wait(
-          batch.map((item) async {
-            if (!RegExp(r'^[a-zA-Z0-9_-]+$').hasMatch(item.id)) {
+          batch.map((initialItem) async {
+            if (!RegExp(r'^[a-zA-Z0-9_-]+$').hasMatch(initialItem.id)) {
               throw const FormatException('无效的记录 ID');
             }
-            await client.write(
-              'MT/records/${item.id}.json',
-              jsonEncode(item.toJson()),
-            );
+            var candidate = initialItem;
+            var exists = remoteExists.contains(candidate.id);
+            var etag = remoteEtags[candidate.id];
+            for (var attempt = 0; attempt < 3; attempt++) {
+              try {
+                final newEtag = await client.write(
+                  'MT/records/${candidate.id}.json',
+                  jsonEncode(candidate.toJson()),
+                  ifMatch: etag,
+                  ifNoneMatch: !exists && etag == null,
+                );
+                if (newEtag != null) {
+                  next['${candidate.id}.json'] = {
+                    'version': newEtag,
+                    'record': candidate.toJson(),
+                  };
+                } else {
+                  next.remove('${candidate.id}.json');
+                }
+                return;
+              } on DavPreconditionFailedException {
+                if (attempt == 2) rethrow;
+                final latestRaw = await client.readWithVersion(
+                  'MT/records/${candidate.id}.json',
+                );
+                if (latestRaw == null) {
+                  exists = false;
+                  etag = null;
+                  continue;
+                }
+                exists = true;
+                etag = latestRaw.version;
+                final latestEntry = _clampClockSkew(
+                  WatchEntry.fromJson(
+                    Map<String, dynamic>.from(
+                      jsonDecode(latestRaw.content) as Map,
+                    ),
+                  ),
+                  DateTime.now().toUtc(),
+                );
+                final reconciled = mergeRecordVersions(
+                  candidate,
+                  latestEntry,
+                );
+                if (!sameRecord(reconciled, candidate)) {
+                  candidate = reconciled;
+                  conflictIncoming.add(reconciled);
+                }
+                if (sameRecord(reconciled, latestEntry)) {
+                  next['${candidate.id}.json'] = {
+                    'version': etag,
+                    'record': latestEntry.toJson(),
+                  };
+                  return;
+                }
+              }
+            }
           }),
         );
         uploaded += batch.length;
         onProgress?.call('上传记录', uploaded, outgoing.length);
       }
-      // Newly uploaded files have a new ETag; the next sync fetches just those.
-      for (final item in outgoing) {
-        next.remove('${item.id}.json');
+      if (conflictIncoming.isNotEmpty) {
+        await store.putAll(conflictIncoming);
       }
-      final remoteOrderRaw = await client.read('MT/manual-orders.json');
-      final remoteOrders = remoteOrderRaw == null
+      await _syncManualOrders(store, client);
+      await directory.create(recursive: true);
+      final temporary = File('${cache.path}.tmp');
+      await temporary.writeAsString(jsonEncode({'entries': next}), flush: true);
+      await temporary.rename(cache.path);
+      return MtSyncResult(
+        incoming.length + conflictIncoming.length,
+        outgoing.length,
+      );
+    } finally {
+      client.close();
+    }
+  }
+
+  Future<void> _syncManualOrders(
+    JournalStore store,
+    WebDavClient client,
+  ) async {
+    for (var attempt = 0; attempt < 3; attempt++) {
+      final remoteRead = await client.readWithVersion('MT/manual-orders.json');
+      final remoteOrders = remoteRead == null
           ? <String, ManualOrder>{}
-          : decodeManualOrders(jsonDecode(remoteOrderRaw));
+          : decodeManualOrders(jsonDecode(remoteRead.content));
       final mergedOrders = <String, ManualOrder>{...remoteOrders};
       for (final item in store.manualOrders.entries) {
         final remoteValue = mergedOrders[item.key];
@@ -161,21 +260,21 @@ class MtSyncService {
         }
       }
       await store.mergeManualOrders(mergedOrders);
-      if (jsonEncode(encodeManualOrders(remoteOrders)) !=
+      if (jsonEncode(encodeManualOrders(remoteOrders)) ==
           jsonEncode(encodeManualOrders(mergedOrders))) {
+        return;
+      }
+      try {
         await client.write(
           'MT/manual-orders.json',
           jsonEncode(encodeManualOrders(mergedOrders)),
+          ifMatch: remoteRead?.version,
+          ifNoneMatch: remoteRead == null,
         );
+        return;
+      } on DavPreconditionFailedException {
+        if (attempt == 2) rethrow;
       }
-      await directory.create(recursive: true);
-      final temporary = File('${cache.path}.tmp');
-      await temporary.writeAsString(jsonEncode({'entries': next}), flush: true);
-      if (Platform.isWindows && await cache.exists()) await cache.delete();
-      await temporary.rename(cache.path);
-      return MtSyncResult(incoming.length, outgoing.length);
-    } finally {
-      client.close();
     }
   }
 }

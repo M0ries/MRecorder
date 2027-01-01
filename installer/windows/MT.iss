@@ -1,13 +1,17 @@
+#ifndef AppVersion
+  #define AppVersion "1.4.8"
+#endif
+
 [Setup]
 AppId=app.memorytaker.MT
 AppName=MRecorder
-AppVersion=1.4.8
+AppVersion={#AppVersion}
 AppPublisher=MRecorder contributors
 DefaultDirName={localappdata}\Programs\MT
 DefaultGroupName=MRecorder
 PrivilegesRequired=lowest
 OutputDir=..\..\build\installer
-OutputBaseFilename=MR_windows_1.4.8
+OutputBaseFilename=MR_windows_{#AppVersion}
 SetupIconFile=..\..\windows\runner\resources\app_icon.ico
 UninstallDisplayIcon={app}\MRecorder.exe
 Compression=lzma2

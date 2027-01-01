@@ -2,11 +2,27 @@ import 'dart:convert';
 import 'dart:io';
 
 import 'package:flutter/foundation.dart';
-import 'package:shared_preferences/shared_preferences.dart';
 import 'package:path_provider/path_provider.dart';
+import 'package:shared_preferences/shared_preferences.dart';
 
-import '../model/watch_entry.dart';
 import '../model/manual_order.dart';
+import '../model/watch_entry.dart';
+
+class CorruptJournalException implements Exception {
+  const CorruptJournalException({
+    required this.directory,
+    required this.corruptedFile,
+    required this.cause,
+  });
+
+  final Directory directory;
+  final File corruptedFile;
+  final Object cause;
+
+  @override
+  String toString() =>
+      '本地记录文件无法读取（已保留为 ${corruptedFile.path}）：$cause';
+}
 
 class JournalStore extends ChangeNotifier {
   JournalStore(this._prefs, this._file);
@@ -14,57 +30,141 @@ class JournalStore extends ChangeNotifier {
   final File _file;
   final Map<String, WatchEntry> _entries = {};
   final Map<String, ManualOrder> _manualOrders = {};
+  List<WatchEntry>? _cachedEntries;
+  List<WatchEntry>? _cachedAllEntries;
+  int _revision = 0;
   Future<void> _pendingSave = Future<void>.value();
 
-  static Future<JournalStore> open({Directory? directory}) async {
-    final base = directory ?? await getApplicationSupportDirectory();
-    await base.create(recursive: true);
-    final store = JournalStore(
-      await SharedPreferences.getInstance(),
-      File('${base.path}${Platform.pathSeparator}mt_records_v1.json'),
-    );
-    String? raw;
-    if (await store._file.exists()) {
-      raw = await store._file.readAsString();
-    } else {
-      raw = store._prefs.getString('mt.entries.v1');
-    }
-    if (raw != null) {
-      try {
-        final data = jsonDecode(raw) as Map<String, dynamic>;
-        for (final value in data['entries'] as List? ?? const []) {
-          final entry = WatchEntry.fromJson(
-            Map<String, dynamic>.from(value as Map),
-          );
-          store._entries[entry.id] = entry;
-        }
-        store._manualOrders.addAll(decodeManualOrders(data['manualOrders']));
-      } catch (_) {
-        final backup = File('${store._file.path}.bak');
-        if (await backup.exists()) {
-          final recovered = await backup.readAsString();
-          final data = jsonDecode(recovered) as Map<String, dynamic>;
-          for (final value in data['entries'] as List? ?? const []) {
-            final entry = WatchEntry.fromJson(
-              Map<String, dynamic>.from(value as Map),
-            );
-            store._entries[entry.id] = entry;
-          }
-          store._manualOrders.addAll(decodeManualOrders(data['manualOrders']));
-          await store._file.writeAsString(recovered, flush: true);
-        } else {
-          rethrow;
-        }
-      }
-    }
-    return store;
+  Directory get storageDirectory => _file.parent;
+  int get revision => _revision;
+
+  void _invalidateCache() {
+    _cachedEntries = null;
+    _cachedAllEntries = null;
+    _revision++;
   }
 
-  List<WatchEntry> get entries =>
-      _entries.values.where((e) => !e.deleted).toList()
-        ..sort((a, b) => b.updatedAt.compareTo(a.updatedAt));
+  static Future<List<File>> _dailyBackups(File mainFile) async {
+    if (!await mainFile.parent.exists()) return const [];
+    final prefix = '${mainFile.path}.before-';
+    final backups = await mainFile.parent
+        .list()
+        .where(
+          (item) =>
+              item is File &&
+              item.path.startsWith(prefix) &&
+              item.path.endsWith('.bak'),
+        )
+        .cast<File>()
+        .toList();
+    backups.sort((a, b) => b.path.compareTo(a.path));
+    return backups;
+  }
 
-  List<WatchEntry> get allEntries => _entries.values.toList();
+  void _loadRaw(String raw) {
+    final parsedEntries = <String, WatchEntry>{};
+    final data = jsonDecode(raw) as Map<String, dynamic>;
+    for (final value in data['entries'] as List? ?? const []) {
+      final entry = WatchEntry.fromJson(
+        Map<String, dynamic>.from(value as Map),
+      );
+      parsedEntries[entry.id] = entry;
+    }
+    final parsedOrders = decodeManualOrders(data['manualOrders']);
+    _entries
+      ..clear()
+      ..addAll(parsedEntries);
+    _manualOrders
+      ..clear()
+      ..addAll(parsedOrders);
+    _invalidateCache();
+  }
+
+  static Future<JournalStore> open({
+    Directory? directory,
+    bool resetIfCorrupt = false,
+  }) async {
+    final base = directory ?? await getApplicationSupportDirectory();
+    await base.create(recursive: true);
+    final mainFile = File(
+      '${base.path}${Platform.pathSeparator}mt_records_v1.json',
+    );
+    final store = JournalStore(await SharedPreferences.getInstance(), mainFile);
+
+    if (resetIfCorrupt) {
+      await store._save();
+      return store;
+    }
+
+    final tmpFile = File('${mainFile.path}.tmp');
+    final bakFile = File('${mainFile.path}.bak');
+    final daily = await _dailyBackups(mainFile);
+    final candidates = <File>[
+      if (await mainFile.exists()) mainFile,
+      if (await tmpFile.exists()) tmpFile,
+      if (await bakFile.exists()) bakFile,
+      ...daily,
+    ];
+
+    if (candidates.isEmpty) {
+      final legacy = store._prefs.getString('mt.entries.v1');
+      if (legacy != null) {
+        store._loadRaw(legacy);
+      }
+      return store;
+    }
+
+    Object? firstError;
+    for (final candidate in candidates) {
+      try {
+        final raw = await candidate.readAsString();
+        store._loadRaw(raw);
+        if (candidate.path != mainFile.path) {
+          final promoteTmp = File('${mainFile.path}.recover.tmp');
+          await promoteTmp.writeAsString(raw, flush: true);
+          await promoteTmp.rename(mainFile.path);
+          if (candidate.path == tmpFile.path && await tmpFile.exists()) {
+            try {
+              await tmpFile.delete();
+            } catch (_) {}
+          }
+        }
+        return store;
+      } catch (error) {
+        firstError ??= error;
+        store._entries.clear();
+        store._manualOrders.clear();
+        store._invalidateCache();
+      }
+    }
+
+    final stamp = DateTime.now()
+        .toUtc()
+        .toIso8601String()
+        .replaceAll(':', '-')
+        .replaceAll('.', '-');
+    final preserved = File(
+      '${base.path}${Platform.pathSeparator}mt_records_v1.corrupt-$stamp.json',
+    );
+    final source = await mainFile.exists() ? mainFile : candidates.first;
+    await source.copy(preserved.path);
+    if (await mainFile.exists()) {
+      await mainFile.delete();
+    }
+    throw CorruptJournalException(
+      directory: base,
+      corruptedFile: preserved,
+      cause: firstError ?? const FormatException('记录文件损坏'),
+    );
+  }
+
+  List<WatchEntry> get entries => _cachedEntries ??= List.unmodifiable(
+    _entries.values.where((e) => !e.deleted).toList()
+      ..sort((a, b) => b.updatedAt.compareTo(a.updatedAt)),
+  );
+
+  List<WatchEntry> get allEntries =>
+      _cachedAllEntries ??= List.unmodifiable(_entries.values.toList());
   Map<String, ManualOrder> get manualOrders => Map.unmodifiable(_manualOrders);
   ManualOrder? manualOrder(String mode) => _manualOrders[mode];
 
@@ -82,6 +182,7 @@ class JournalStore extends ChangeNotifier {
           ? previous.add(const Duration(microseconds: 1))
           : now,
     );
+    _invalidateCache();
     await _save();
   }
 
@@ -99,7 +200,10 @@ class JournalStore extends ChangeNotifier {
         changed = true;
       }
     }
-    if (changed) await _save();
+    if (changed) {
+      _invalidateCache();
+      await _save();
+    }
   }
 
   Future<void> clearManualOrders() async {
@@ -115,6 +219,7 @@ class JournalStore extends ChangeNotifier {
             : previous.add(const Duration(microseconds: 1)),
       );
     }
+    _invalidateCache();
     await _save();
   }
 
@@ -138,6 +243,7 @@ class JournalStore extends ChangeNotifier {
       );
       clock = clock.add(const Duration(microseconds: 1));
     }
+    _invalidateCache();
     await _save();
   }
 
@@ -151,15 +257,27 @@ class JournalStore extends ChangeNotifier {
     return null;
   }
 
+  static WatchEntry _clampFutureTimestamp(WatchEntry entry) {
+    final maxAllowed = DateTime.now().toUtc().add(const Duration(minutes: 5));
+    if (entry.updatedAt.isAfter(maxAllowed)) {
+      return entry.copyWith(updatedAt: DateTime.now().toUtc());
+    }
+    return entry;
+  }
+
   Future<void> put(WatchEntry entry) async {
-    _entries[entry.id] = entry;
+    final normalized = _clampFutureTimestamp(entry);
+    _entries[normalized.id] = normalized;
+    _invalidateCache();
     await _save();
   }
 
   Future<void> putAll(Iterable<WatchEntry> entries) async {
     for (final entry in entries) {
-      _entries[entry.id] = entry;
+      final normalized = _clampFutureTimestamp(entry);
+      _entries[normalized.id] = normalized;
     }
+    _invalidateCache();
     await _save();
   }
 
@@ -167,6 +285,7 @@ class JournalStore extends ChangeNotifier {
     final entry = _entries[id];
     if (entry == null) return;
     _entries[id] = entry.copyWith(deleted: true);
+    _invalidateCache();
     await _save();
   }
 
@@ -193,25 +312,12 @@ class JournalStore extends ChangeNotifier {
       final daily = File('${_file.path}.before-$day.bak');
       if (!await daily.exists()) {
         await _file.copy(daily.path);
-        final backups = await _file.parent
-            .list()
-            .where(
-              (item) =>
-                  item is File &&
-                  item.path.startsWith('${_file.path}.before-') &&
-                  item.path.endsWith('.bak'),
-            )
-            .cast<File>()
-            .toList();
-        backups.sort((a, b) => b.path.compareTo(a.path));
+        final backups = await _dailyBackups(_file);
         for (final old in backups.skip(7)) {
           await old.delete();
         }
       }
       await _file.copy('${_file.path}.bak');
-    }
-    if (Platform.isWindows && await _file.exists()) {
-      await _file.delete();
     }
     await temporary.rename(_file.path);
     notifyListeners();

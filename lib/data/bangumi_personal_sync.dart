@@ -3,6 +3,7 @@ import 'dart:convert';
 import 'dart:io';
 
 import '../model/watch_entry.dart';
+import 'app_version.dart';
 import 'bangumi_error.dart';
 import 'journal_store.dart';
 
@@ -59,7 +60,7 @@ class BangumiPersonalClient {
     req.headers.set(HttpHeaders.authorizationHeader, 'Bearer $token');
     req.headers.set(
       HttpHeaders.userAgentHeader,
-      'MRecorder/1.4.8 (https://github.com/M0ries/MRecorder)',
+      AppVersion.userAgent,
     );
     req.headers.set(HttpHeaders.acceptHeader, 'application/json');
     if (body != null) {
@@ -120,33 +121,53 @@ class BangumiPersonalClient {
   }
 
   /// Bangumi does not allow writing anime ep_status directly. Mark only newly
-  /// watched main episodes, without resetting skips or special episodes.
+  /// watched main episodes by sequential order, paginating beyond 200 episodes
+  /// and supporting second-season sort numbers (e.g. 13..24).
   Future<bool> markWatchedThrough(int id, int from, int through) async {
     if (through <= from) return true;
-    final response = Map<String, dynamic>.from(
-      await request(
-        'GET',
-        '/v0/episodes?subject_id=$id&type=0&limit=200&offset=0',
-      ) as Map,
-    );
-    final episodes =
-        (response['data'] as List? ?? const [])
-            .map((item) => Map<String, dynamic>.from(item as Map))
-            .where((item) => (item['sort'] as num?)?.toDouble() != null)
+    final all = <Map<String, dynamic>>[];
+    const pageSize = 200;
+    for (var offset = 0; ; offset += pageSize) {
+      final response = Map<String, dynamic>.from(
+        await request(
+          'GET',
+          '/v0/episodes?subject_id=$id&type=0&limit=$pageSize&offset=$offset',
+        ) as Map,
+      );
+      final page = (response['data'] as List? ?? const [])
+          .map((item) => Map<String, dynamic>.from(item as Map))
+          .toList();
+      all.addAll(page);
+      final total = (response['total'] as num?)?.toInt();
+      if (page.length < pageSize || (total != null && all.length >= total)) {
+        break;
+      }
+    }
+    final mainEpisodes =
+        all
+            .where((item) {
+              final sort = (item['sort'] as num?)?.toDouble();
+              final idVal = (item['id'] as num?)?.toInt();
+              return idVal != null &&
+                  sort != null &&
+                  sort == sort.roundToDouble();
+            })
             .toList()
-          ..sort((a, b) => (a['sort'] as num).compareTo(b['sort'] as num));
-    if (through > episodes.length) return false;
-    final ids = episodes
-        .where((item) {
-          final sort = (item['sort'] as num).toDouble();
-          return sort > from && sort <= through && sort == sort.roundToDouble();
-        })
+          ..sort((a, b) {
+            final order = (a['sort'] as num).compareTo(b['sort'] as num);
+            return order != 0
+                ? order
+                : (a['id'] as num).compareTo(b['id'] as num);
+          });
+    if (from < 0 || through > mainEpisodes.length) return false;
+    final ids = mainEpisodes
+        .sublist(from, through)
         .map((item) => (item['id'] as num).toInt())
         .toList();
-    if (ids.length != through - from) return false;
-    if (ids.isNotEmpty) {
+    for (var offset = 0; offset < ids.length; offset += 200) {
+      final batch = ids.skip(offset).take(200).toList();
       await request('PATCH', '/v0/users/-/collections/$id/episodes', {
-        'episode_id': ids,
+        'episode_id': batch,
         'type': 2,
       });
     }

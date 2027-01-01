@@ -62,6 +62,20 @@ Map<String, WatchEntry> reconcileRecordIdentities(
 }
 
 /// Preserve the latest edit while recovering information absent from that copy.
+WatchEntry mergeRecordVersions(WatchEntry a, WatchEntry b) {
+  final aNewer =
+      a.updatedAt.isAfter(b.updatedAt) ||
+      (a.updatedAt.isAtSameMomentAs(b.updatedAt) &&
+          jsonEncode(a.toJson()).compareTo(jsonEncode(b.toJson())) >= 0);
+  final primary = aNewer ? a : b;
+  final secondary = aNewer ? b : a;
+  if (primary.deleted || secondary.deleted) return primary;
+  final merged = _fillMissing(primary, secondary);
+  if (sameRecord(merged, primary)) return primary;
+  final bump = primary.updatedAt.add(const Duration(microseconds: 1));
+  return merged.copyWith(updatedAt: bump);
+}
+
 WatchEntry _fillMissing(WatchEntry primary, WatchEntry secondary) {
   String text(String a, String b) => a.isNotEmpty ? a : b;
   List<T> list<T>(List<T> a, List<T> b) => a.isNotEmpty ? a : b;

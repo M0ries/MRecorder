@@ -8,9 +8,9 @@
 
 | 设备 | 文件 | 安装方式 |
 | --- | --- | --- |
-| macOS | `MR_macos_1.4.8.dmg` | 打开后将 MRecorder 拖入“应用程序” |
-| Windows | `MR_windows_1.4.8.exe` | 运行安装程序 |
-| iPhone / iPad | `MR_ios_unsigned_1.4.8.ipa` | 未签名包，需自行签名后安装 |
+| macOS | `MR_macos_<版本>.dmg` | 打开后将 MRecorder 拖入“应用程序” |
+| Windows | `MR_windows_<版本>.exe` | 运行安装程序 |
+| iPhone / iPad | `MR_ios_unsigned_<版本>.ipa` | 未签名包，需自行签名后安装 |
 
 macOS 安装包未公证，首次打开可能需要在系统设置中确认。iOS/iPadOS 包不能直接安装到普通设备。
 
@@ -48,6 +48,7 @@ macOS 安装包未公证，首次打开可能需要在系统设置中确认。iO
 ## 数据与兼容性
 
 - 记录在本机保存为 JSON；开启同步后，MRecorder 会把记录存入 WebDAV 的 `MT/records/`，手动顺序另存为 `MT/manual-orders.json`。同一 Bangumi 作品即使被旧设备保存成不同内部记录，也会合并为一部，并同步删除标记。所有设备应更新至当前版本。
+- 项目早期代号为 `MemoryTaker`（简称 `MT`），为保持旧版本本地数据、备份与 WebDAV 同步目录的向后兼容，Dart 包名（`memory_taker`）、本地文件名（`mt_records_v1.json`）及同步路径（`MT/`）保留原有命名。
 - WebDAV 密码保存在本机系统安全存储中，不会写入记录文件；建议使用 HTTPS。
 - Bangumi 资料用于封面、简介和总集数。你手动写的观看日期、私人笔记与自定义总集数不会被资料刷新覆盖。
 - Kazumi 的新版 `snapshot.json` 和 `changes/*.jsonl` 历史文件可导入；旧版 `histories.tmp` 不支持。播放位置表示最近一次播放停在何处，不是累计观看时长。

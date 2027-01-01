@@ -3,6 +3,7 @@ import 'dart:io';
 
 import 'package:crypto/crypto.dart';
 
+import 'app_version.dart';
 import 'bangumi_error.dart';
 import 'content_cache.dart';
 
@@ -55,37 +56,37 @@ class BangumiClient {
     : apiBase = apiBase ?? Uri.parse('https://api.bgm.tv');
   final String token;
   final Uri apiBase;
+  static final HttpClient _http = HttpClient()
+    ..connectionTimeout = const Duration(seconds: 12);
+
   String get _cacheScope => token.isEmpty
       ? 'public'
       : 'account:${sha256.convert(utf8.encode(token)).toString().substring(0, 16)}';
 
   Future<dynamic> _request(String method, String path, [String? body]) async {
-    final http = HttpClient()..connectionTimeout = const Duration(seconds: 12);
-    try {
-      final request = await http.openUrl(method, apiBase.resolve(path));
-      request.headers.set(
-        HttpHeaders.userAgentHeader,
-        'MRecorder/1.4.8 (https://github.com/M0ries/MRecorder)',
-      );
-      request.headers.set(HttpHeaders.acceptHeader, 'application/json');
-      if (token.isNotEmpty && path.startsWith('/v0/')) {
-        request.headers.set(HttpHeaders.authorizationHeader, 'Bearer $token');
-      }
-      if (body != null) {
-        request.headers.contentType = ContentType.json;
-        request.write(body);
-      }
-      final response = await request.close().timeout(
-        const Duration(seconds: 20),
-      );
-      if (response.statusCode != 200) {
-        await response.drain<void>();
-        throw BangumiRequestException(response.statusCode);
-      }
-      return jsonDecode(await utf8.decodeStream(response));
-    } finally {
-      http.close(force: true);
+    final request = await _http.openUrl(method, apiBase.resolve(path));
+    request.headers.set(
+      HttpHeaders.userAgentHeader,
+      AppVersion.userAgent,
+    );
+    request.headers.set(HttpHeaders.acceptHeader, 'application/json');
+    if (token.isNotEmpty && path.startsWith('/v0/')) {
+      request.headers.set(HttpHeaders.authorizationHeader, 'Bearer $token');
     }
+    if (body != null) {
+      final bytes = utf8.encode(body);
+      request.headers.contentType = ContentType.json;
+      request.contentLength = bytes.length;
+      request.add(bytes);
+    }
+    final response = await request.close().timeout(
+      const Duration(seconds: 20),
+    );
+    if (response.statusCode != 200) {
+      await response.drain<void>();
+      throw BangumiRequestException(response.statusCode);
+    }
+    return jsonDecode(await utf8.decodeStream(response));
   }
 
   Future<List<BangumiSubject>> search(String keyword) async {
