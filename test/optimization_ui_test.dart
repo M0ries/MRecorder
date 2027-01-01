@@ -21,6 +21,11 @@ void main() {
     final corruptFile = File('${dir.path}/mt_records_v1.corrupt-test.json');
     await tester.runAsync(() => corruptFile.writeAsString('bad'));
 
+    final preOpenedStore = await tester.runAsync(
+      () => JournalStore.open(directory: dir, resetIfCorrupt: true),
+    );
+    if (preOpenedStore == null) throw StateError('No store');
+
     JournalStore? recoveredStore;
     await tester.pumpWidget(
       RecoveryApp(
@@ -29,6 +34,7 @@ void main() {
           corruptedFile: corruptFile,
           cause: const FormatException('bad json'),
         ),
+        openFreshStore: (_) async => preOpenedStore,
         onRecovered: (store) => recoveredStore = store,
       ),
     );
@@ -40,12 +46,6 @@ void main() {
     expect(find.text('继续启动'), findsOneWidget);
     await tester.tap(find.text('继续启动'));
     await tester.pumpAndSettle();
-    for (var i = 0; i < 10 && recoveredStore == null; i++) {
-      await tester.runAsync(
-        () => Future<void>.delayed(const Duration(milliseconds: 50)),
-      );
-      await tester.pump();
-    }
     expect(recoveredStore, isNotNull);
     expect(await tester.runAsync(() => corruptFile.exists()), isTrue);
   });

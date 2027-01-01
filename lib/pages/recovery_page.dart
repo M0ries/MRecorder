@@ -13,10 +13,12 @@ class RecoveryApp extends StatefulWidget {
     super.key,
     required this.error,
     required this.onRecovered,
+    this.openFreshStore,
   });
 
   final CorruptJournalException error;
   final ValueChanged<JournalStore> onRecovered;
+  final Future<JournalStore> Function(Directory directory)? openFreshStore;
 
   @override
   State<RecoveryApp> createState() => _RecoveryAppState();
@@ -38,10 +40,12 @@ class _RecoveryAppState extends State<RecoveryApp> {
       );
       if (selected == null) return;
       final raw = await selected.readAsString();
-      final store = await JournalStore.open(
-        directory: widget.error.directory,
-        resetIfCorrupt: true,
-      );
+      final store = widget.openFreshStore != null
+          ? await widget.openFreshStore!(widget.error.directory)
+          : await JournalStore.open(
+              directory: widget.error.directory,
+              resetIfCorrupt: true,
+            );
       final count = await const ExternalImportService().importMtJson(
         store,
         raw,
@@ -86,10 +90,12 @@ class _RecoveryAppState extends State<RecoveryApp> {
       message = null;
     });
     try {
-      final store = await JournalStore.open(
-        directory: widget.error.directory,
-        resetIfCorrupt: true,
-      );
+      final store = widget.openFreshStore != null
+          ? await widget.openFreshStore!(widget.error.directory)
+          : await JournalStore.open(
+              directory: widget.error.directory,
+              resetIfCorrupt: true,
+            );
       if (mounted) widget.onRecovered(store);
     } catch (error) {
       if (mounted) setState(() => message = '初始化失败：$error');
